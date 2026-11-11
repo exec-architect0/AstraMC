@@ -1,0 +1,350 @@
+package net.minecraft.world.level.block;
+
+import com.mojang.serialization.MapCodec;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.BlockBehaviour.Properties;
+import net.minecraft.world.level.block.state.StateDefinition.Builder;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+import net.minecraft.world.level.block.state.properties.BooleanProperty;
+import net.minecraft.world.level.block.state.properties.EnumProperty;
+import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.level.block.state.properties.RailShape;
+
+public class PoweredRailBlock extends BaseRailBlock {
+    public static final MapCodec<PoweredRailBlock> CODEC = simpleCodec(PoweredRailBlock::new);
+    public static final EnumProperty<RailShape> SHAPE = BlockStateProperties.RAIL_SHAPE_STRAIGHT;
+    public static final BooleanProperty POWERED = BlockStateProperties.POWERED;
+
+    @Override
+    public MapCodec<PoweredRailBlock> codec() {
+        return CODEC;
+    }
+
+    protected PoweredRailBlock(Properties properties) {
+        super(true, properties);
+        this.registerDefaultState(this.stateDefinition.any().setValue(SHAPE, RailShape.NORTH_SOUTH).setValue(POWERED, false).setValue(WATERLOGGED, false));
+    }
+
+    protected boolean findPoweredRailSignal(Level level, BlockPos pos, BlockState state, boolean searchForward, int recursionCount) {
+        if (recursionCount >= 8) {
+            return false;
+        } else {
+            int x = pos.getX();
+            int y = pos.getY();
+            int z = pos.getZ();
+            boolean flag = true;
+            RailShape railShape = state.getValue(SHAPE);
+            switch (railShape) {
+                case NORTH_SOUTH:
+                    if (searchForward) {
+                        z++;
+                    } else {
+                        z--;
+                    }
+                    break;
+                case EAST_WEST:
+                    if (searchForward) {
+                        x--;
+                    } else {
+                        x++;
+                    }
+                    break;
+                case ASCENDING_EAST:
+                    if (searchForward) {
+                        x--;
+                    } else {
+                        x++;
+                        y++;
+                        flag = false;
+                    }
+
+                    railShape = RailShape.EAST_WEST;
+                    break;
+                case ASCENDING_WEST:
+                    if (searchForward) {
+                        x--;
+                        y++;
+                        flag = false;
+                    } else {
+                        x++;
+                    }
+
+                    railShape = RailShape.EAST_WEST;
+                    break;
+                case ASCENDING_NORTH:
+                    if (searchForward) {
+                        z++;
+                    } else {
+                        z--;
+                        y++;
+                        flag = false;
+                    }
+
+                    railShape = RailShape.NORTH_SOUTH;
+                    break;
+                case ASCENDING_SOUTH:
+                    if (searchForward) {
+                        z++;
+                        y++;
+                        flag = false;
+                    } else {
+                        z--;
+                    }
+
+                    railShape = RailShape.NORTH_SOUTH;
+            }
+
+            return this.isSameRailWithPower(level, new BlockPos(x, y, z), searchForward, recursionCount, railShape)
+                || flag && this.isSameRailWithPower(level, new BlockPos(x, y - 1, z), searchForward, recursionCount, railShape);
+        }
+    }
+
+    protected boolean isSameRailWithPower(Level level, BlockPos state, boolean searchForward, int recursionCount, RailShape shape) {
+        BlockState blockState = !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, state, 16) ? null : level.getBlockState(state); // Folia - block updates in unloaded chunks
+        if (blockState == null || !blockState.is(this)) { // Folia - block updates in unloaded chunks
+            return false;
+        } else {
+            RailShape railShape = blockState.getValue(SHAPE);
+            return (
+                    shape != RailShape.EAST_WEST
+                        || railShape != RailShape.NORTH_SOUTH && railShape != RailShape.ASCENDING_NORTH && railShape != RailShape.ASCENDING_SOUTH
+                )
+                && (
+                    shape != RailShape.NORTH_SOUTH
+                        || railShape != RailShape.EAST_WEST && railShape != RailShape.ASCENDING_EAST && railShape != RailShape.ASCENDING_WEST
+                )
+                && blockState.getValue(POWERED)
+                && (level.hasNeighborSignal(state) || this.findPoweredRailSignal(level, state, blockState, searchForward, recursionCount + 1));
+        }
+    }
+
+    @Override
+    protected void updateState(BlockState state, Level level, BlockPos pos, Block block) {
+        // AstraMC start - RailOptimization port (GPL-3.0, ca.fxco/RailOptimization, mechanism reimplementation)
+        // Fast path: batched lane power/depower with update-flag 82 (2|16|64) so lane rails do not
+        // cascade full neighbor updates; one batched update pass fires only the needed edge updates.
+        if (io.papermc.astramc.AstraConfig.get().rails().poweredFast() && !state.getValue(SHAPE).isSlope()) {
+            this.uni$fastUpdateState(state, level, pos);
+            return;
+        }
+        // AstraMC end
+        boolean poweredValue = state.getValue(POWERED);
+        boolean flag = level.hasNeighborSignal(pos)
+            || this.findPoweredRailSignal(level, pos, state, true, 0)
+            || this.findPoweredRailSignal(level, pos, state, false, 0);
+        if (flag != poweredValue) {
+            // CraftBukkit start
+            int power = flag ? 15 : 0;
+            int newPower = org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChange(level, pos, power, 15 - power).getNewCurrent();
+            if (newPower == power) {
+                return;
+            }
+            // CraftBukkit end
+            level.setBlock(pos, state.setValue(POWERED, flag), Block.UPDATE_ALL);
+            level.updateNeighborsAt(pos.below(), this);
+            if (state.getValue(SHAPE).isSlope()) {
+
+                level.updateNeighborsAt(pos.above(), this);
+            }
+        }
+    }
+
+    // AstraMC start - RailOptimization port (GPL-3.0, ca.fxco/RailOptimization)
+    private static final Direction[] UNI_EAST_WEST_DIR = new Direction[]{Direction.EAST, Direction.WEST};
+    private static final Direction[] UNI_NORTH_SOUTH_DIR = new Direction[]{Direction.NORTH, Direction.SOUTH};
+
+    private void uni$giveShapeUpdate(Level level, BlockState state, BlockPos pos, BlockPos fromPos, Direction direction) {
+        BlockState oldState = level.getBlockState(pos);
+        Block.updateOrDestroy(oldState, oldState.updateShape(level, level, pos, direction, fromPos, state, level.getRandom()), level, pos, Block.UPDATE_CLIENTS, 0);
+    }
+
+    private void uni$fastUpdateState(BlockState state, Level level, BlockPos pos) {
+        boolean shouldBePowered = level.hasNeighborSignal(pos)
+            || this.uni$findSignalFaster(level, pos, state, true, 0)
+            || this.uni$findSignalFaster(level, pos, state, false, 0);
+        if (shouldBePowered != state.getValue(POWERED)) {
+            int power = shouldBePowered ? 15 : 0;
+            int newPower = org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChange(level, pos, power, 15 - power).getNewCurrent();
+            if (newPower != power) {
+                return;
+            }
+            RailShape railShape = state.getValue(SHAPE);
+            if (railShape.isSlope()) {
+                level.setBlock(pos, state.setValue(POWERED, shouldBePowered), Block.UPDATE_ALL);
+                level.updateNeighborsAt(pos.below(), this);
+                level.updateNeighborsAt(pos.above(), this);
+            } else if (shouldBePowered) {
+                this.uni$powerLane(level, pos, state, railShape);
+            } else {
+                this.uni$dePowerLane(level, pos, state, railShape);
+            }
+        }
+    }
+
+    private boolean uni$findSignalFaster(Level level, BlockPos pos, BlockState state, boolean searchForward, int distance) {
+        if (distance >= 8) { // vanilla recursion depth
+            return false;
+        }
+        int x = pos.getX();
+        int y = pos.getY();
+        int z = pos.getZ();
+        boolean flag = true;
+        RailShape railShape = state.getValue(SHAPE);
+        switch (railShape) {
+            case NORTH_SOUTH: z += searchForward ? 1 : -1; break;
+            case EAST_WEST: x += searchForward ? -1 : 1; break;
+            case ASCENDING_EAST:
+                if (searchForward) { x--; } else { x++; y++; flag = false; }
+                railShape = RailShape.EAST_WEST; break;
+            case ASCENDING_WEST:
+                if (searchForward) { x--; y++; flag = false; } else { x++; }
+                railShape = RailShape.EAST_WEST; break;
+            case ASCENDING_NORTH:
+                if (searchForward) { z++; } else { z--; y++; flag = false; }
+                railShape = RailShape.NORTH_SOUTH; break;
+            case ASCENDING_SOUTH:
+                if (searchForward) { z++; y++; flag = false; } else { z--; }
+                railShape = RailShape.NORTH_SOUTH; break;
+            default: break;
+        }
+        return this.uni$isSameRailWithPowerFast(level, new BlockPos(x, y, z), searchForward, distance, railShape)
+            || flag && this.uni$isSameRailWithPowerFast(level, new BlockPos(x, y - 1, z), searchForward, distance, railShape);
+    }
+
+    private boolean uni$isSameRailWithPowerFast(Level level, BlockPos pos, boolean searchForward, int distance, RailShape shape) {
+        BlockState blockState = !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, pos, 16) ? null : level.getBlockState(pos); // Folia - block updates in unloaded chunks
+        if (blockState == null || !blockState.is(this)) {
+            return false;
+        }
+        RailShape railShape = blockState.getValue(SHAPE);
+        return (shape != RailShape.EAST_WEST
+                || railShape != RailShape.NORTH_SOUTH && railShape != RailShape.ASCENDING_NORTH && railShape != RailShape.ASCENDING_SOUTH)
+            && (shape != RailShape.NORTH_SOUTH
+                || railShape != RailShape.EAST_WEST && railShape != RailShape.ASCENDING_EAST && railShape != RailShape.ASCENDING_WEST)
+            && blockState.getValue(POWERED)
+            && (level.hasNeighborSignal(pos) || this.uni$findSignalFaster(level, pos, blockState, searchForward, distance + 1));
+    }
+
+    private void uni$powerLane(Level level, BlockPos pos, BlockState mainState, RailShape railShape) {
+        level.setBlock(pos, mainState.setValue(POWERED, true), 82); // 2|16|64 per RailOptimization
+        java.util.HashMap<BlockPos, Boolean> checkedPos = new java.util.HashMap<>();
+        checkedPos.put(pos, true);
+        int[] count = new int[2];
+        Direction[] dirs = railShape == RailShape.NORTH_SOUTH ? UNI_NORTH_SOUTH_DIR : UNI_EAST_WEST_DIR;
+        for (int i = 0; i < dirs.length; i++) {
+            for (int zstep = 1; zstep < 8; zstep++) {
+                BlockPos newPos = pos.relative(dirs[i], zstep);
+                BlockState state = !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, newPos, 16) ? null : level.getBlockState(newPos);
+                if (state == null) break;
+                if (checkedPos.containsKey(newPos)) {
+                    if (!checkedPos.get(newPos)) break;
+                    count[i]++;
+                } else {
+                    if (!state.is(this) || state.getValue(POWERED)) {
+                        checkedPos.put(newPos, false);
+                        break;
+                    }
+                    if (!level.hasNeighborSignal(newPos)
+                        && !this.uni$findSignalFaster(level, newPos, state, true, 0)
+                        && !this.uni$findSignalFaster(level, newPos, state, false, 0)) {
+                        checkedPos.put(newPos, false);
+                        break;
+                    }
+                    int power = 15;
+                    int newPower = org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChange(level, newPos, 0, power).getNewCurrent();
+                    if (newPower != power) {
+                        checkedPos.put(newPos, false);
+                        break;
+                    }
+                    level.setBlock(newPos, state.setValue(POWERED, true), 82);
+                    checkedPos.put(newPos, true);
+                    count[i]++;
+                }
+            }
+        }
+        this.uni$updateRails(level, pos, mainState, dirs, count);
+    }
+
+    private void uni$dePowerLane(Level level, BlockPos pos, BlockState mainState, RailShape railShape) {
+        level.setBlock(pos, mainState.setValue(POWERED, false), 82);
+        int[] count = new int[2];
+        Direction[] dirs = railShape == RailShape.NORTH_SOUTH ? UNI_NORTH_SOUTH_DIR : UNI_EAST_WEST_DIR;
+        for (int i = 0; i < dirs.length; i++) {
+            for (int zstep = 1; zstep < 8; zstep++) {
+                BlockPos newPos = pos.relative(dirs[i], zstep);
+                BlockState state = !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(level, newPos, 16) ? null : level.getBlockState(newPos);
+                if (state == null) break;
+                if (!state.is(this) || !state.getValue(POWERED) || level.hasNeighborSignal(newPos)) break;
+                if (this.uni$findSignalFaster(level, newPos, state, true, 0)
+                    || this.uni$findSignalFaster(level, newPos, state, false, 0)) break;
+                int power = 0;
+                int newPower = org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChange(level, newPos, 15, power).getNewCurrent();
+                if (newPower != power) break;
+                level.setBlock(newPos, state.setValue(POWERED, false), 82);
+                count[i]++;
+            }
+        }
+        this.uni$updateRails(level, pos, mainState, dirs, count);
+    }
+
+    private void uni$updateRails(Level level, BlockPos pos, BlockState mainState, Direction[] dirs, int[] count) {
+        Block block = mainState.getBlock();
+        for (int i = 0; i < dirs.length; i++) {
+            int countAmt = count[i];
+            Direction dir = dirs[i];
+            for (int c = countAmt; c >= 0; c--) {
+                BlockPos p = pos.relative(dir, c);
+                level.neighborChanged(p, block, null);
+                level.neighborChanged(p.above(), block, null);
+                level.neighborChanged(p.below(), block, null);
+                level.neighborChanged(p.north(), block, null);
+                level.neighborChanged(p.south(), block, null);
+                level.neighborChanged(p.east(), block, null);
+                level.neighborChanged(p.west(), block, null);
+                if (c == countAmt) {
+                    level.neighborChanged(pos.relative(dir, c + 1).above(), block, null);
+                }
+            }
+            for (int c = countAmt; c >= 0; c--) {
+                BlockPos p = pos.relative(dir, c);
+                this.uni$giveShapeUpdate(level, mainState, p.above(), pos, Direction.DOWN);
+                this.uni$giveShapeUpdate(level, mainState, p.below(), pos, Direction.UP);
+                this.uni$giveShapeUpdate(level, mainState, p.north(), pos, Direction.SOUTH);
+                this.uni$giveShapeUpdate(level, mainState, p.south(), pos, Direction.NORTH);
+                this.uni$giveShapeUpdate(level, mainState, p.east(), pos, Direction.WEST);
+                this.uni$giveShapeUpdate(level, mainState, p.west(), pos, Direction.EAST);
+                if (c == countAmt) {
+                    this.uni$giveShapeUpdate(level, mainState, pos.relative(dir, c + 1), pos, dir);
+                }
+            }
+        }
+    }
+    // AstraMC end - RailOptimization port
+
+    @Override
+    public Property<RailShape> getShapeProperty() {
+        return SHAPE;
+    }
+
+    @Override
+    protected BlockState rotate(BlockState state, Rotation rotation) {
+        RailShape railShape = state.getValue(SHAPE);
+        RailShape railShape1 = this.rotate(railShape, rotation);
+        return state.setValue(SHAPE, railShape1);
+    }
+
+    @Override
+    protected BlockState mirror(BlockState state, Mirror mirror) {
+        RailShape railShape = state.getValue(SHAPE);
+        RailShape railShape1 = this.mirror(railShape, mirror);
+        return state.setValue(SHAPE, railShape1);
+    }
+
+    @Override
+    protected void createBlockStateDefinition(Builder<Block, BlockState> builder) {
+        builder.add(SHAPE, POWERED, WATERLOGGED);
+    }
+}
