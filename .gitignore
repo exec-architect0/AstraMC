@@ -8,3 +8,6 @@ build/
 run/
 *.log
 *.jar
+__pycache__/
+*.pyc
+server-fork/

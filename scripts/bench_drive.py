@@ -76,8 +76,7 @@ def main():
     noai = len(sys.argv) > 7 and sys.argv[7] == "noai"
     samples_n = int(sys.argv[8]) if len(sys.argv) > 8 else 6
     if len(sys.argv) > 7 and sys.argv[7] == "orbs":
-        # Clumps port demo: mixed-value XP orbs in one tight pile. Vanilla only
-        # merges EQUAL-value orbs; AstraMC clumps merges any-value within radius.
+        # Vanilla XP orb pile benchmark
         rng = random.Random(42)
         spawned = 0
         batch = 250

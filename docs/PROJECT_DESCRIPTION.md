@@ -26,12 +26,10 @@ compatibility out of the box.
 - **Spark is not bundled.** Spark is a profiler, not an optimizer. Nothing in
   the AstraMC jar reports to, embeds, or depends on spark/lucko artifacts.
 
-## Bundled optimizations (native implementations, config-gated)
+## Bundled optimizations (native always-on implementations)
 
 | Feature | Origin (license) | Mechanism |
 |---|---|---|
-| Orb merging | Clumps (MIT) | Nearby XP orbs of any value merge into fewer orbs (any-value absorption, capped value, deterministic tie-break) |
-| Fast nether portals | Disable Portal Checks (CC0-1.0, reimplementation) | `portal.nether-mode: fast` completes nether teleport at scaled coordinates without destination scans/chunk-load bursts; `vanilla` is default |
 | Moonrise chunk-system completion | upstream (Paper/Folia) | Full moonrise semantics restored where prior partial patch application left gaps (view-distance holder init, chunk-tick iteration, tracker paths) |
 | Universal plugin compat | original work | scheduler bridge + open plugin gates (see above) |
 
@@ -75,8 +73,7 @@ threading on the same hardware.
 
 ## Licensing
 
-AstraMC is GPLv3. Folia/Paper are GPLv3-family; Clumps (MIT), Disable Portal
-Checks (CC0-1.0) and the other mined references permit redistribution under
+AstraMC is GPLv3. Folia/Paper are GPLv3-family; the ported references permit redistribution under
 their terms or via license-compatible reimplementation. See PATCHES-LICENSE
 upstream and docs/INVENTORY.md for the per-feature license ledger. No
 all-rights-reserved code is included; the one ARR reference

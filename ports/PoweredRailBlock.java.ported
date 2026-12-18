@@ -126,7 +126,8 @@ public class PoweredRailBlock extends BaseRailBlock {
         // AstraMC start - RailOptimization port (GPL-3.0, ca.fxco/RailOptimization, mechanism reimplementation)
         // Fast path: batched lane power/depower with update-flag 82 (2|16|64) so lane rails do not
         // cascade full neighbor updates; one batched update pass fires only the needed edge updates.
-        if (io.papermc.astramc.AstraConfig.get().rails().poweredFast() && !state.getValue(SHAPE).isSlope()) {
+        // Slopes fall through to the standard slope update path.
+        if (!state.getValue(SHAPE).isSlope()) {
             this.uni$fastUpdateState(state, level, pos);
             return;
         }

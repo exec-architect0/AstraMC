@@ -13,22 +13,12 @@ run_one() {
   mkdir -p "$RUN/config"
   if [ "$feats" = "off" ]; then
     cat > "$RUN/config/astramc.yml" <<'EOF'
-clumps:
-  enabled: false
-portal:
-  nether-mode: vanilla
 tracking:
   range-multiplier: 1.0
   update-interval: 1
   per-entity-type: {}
 rails:
-  powered-fast: false
-  optimized-physics: false
   max-speed-multiplier: 1.0
-network:
-  flush-consolidation: false
-ai:
-  fast-goals: false
 blockentities:
   max-ticks-per-region: -1
 recipes:

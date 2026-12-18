@@ -6,26 +6,24 @@ optimization mods selected for the 100-player Aternos target. Universal
 legacy-plugin compatibility is always on (scheduler bridge), not a mode.
 
 All ports are **native mechanism implementations inside the fork** (no Fabric
-loader, no mixins). Each entry lists the upstream project, its license, what
-was ported, and how it is configured (`config/astramc.yml`).
+loader, no mixins). Core optimizations are **always-on invariants**; only
+gameplay, tracking, and throttling knobs are exposed in `config/astramc.yml`.
 
-## Ported as native mechanisms (config-gated)
+## Ported as native mechanisms
 
 | # | Upstream mod | License | Ported mechanism | Config key | Default |
 |---|---|---|---|---|---|
-| 1 | Clumps (jaredlll08) | MIT | Cross-value XP orb merging into single orbs up to `max-orb-value`, deterministic tie-breaking; runs on the same vanilla per-region merge cadence | `clumps.enabled` / `merge-radius` / `max-orb-value` | true / 0.5 / 4,000,000 |
-| 2 | Disable Portal Checks | CC0-1.0 | Nether portal `fast` mode: completes teleport at scaled coords, skipping the async portal search / double-check / creation chain | `portal.nether-mode` | vanilla |
-| 3 | VMP (verymanyplayers) | MIT | Tracker sync staggering (`update-interval`, round-robin by entity id) + global tracking-range multiplier + per-entity-type range overrides | `tracking.update-interval` / `range-multiplier` / `per-entity-type` | 1 / 1.0 / {} |
-| 4 | Krypton | LGPL-3.0 | Netty `FlushConsolidationHandler(256, autoFlush)` at the head of every connection pipeline (fewer syscall flushes under packet bursts) | `network.flush-consolidation` | true |
-| 5 | Lithium | LGPL-3.0 | GoalSelector empty-set fast paths (goal-less entities skip cleanup/update/tick loops entirely) | `ai.fast-goals` | true |
-| 6 | ServerCore | MIT | Per-region block-entity tick budget: overloaded regions spread BE ticks across following ticks; removal checks still run every tick | `blockentities.max-ticks-per-region` | -1 (off) |
-| 7 | Alternate Current (Space Walker) | MIT | Engine **selection**: Paper ships the complete AC redstone engine; AstraMC makes it the default for every world via the ServerLevel hook | `redstone.implementation` | alternate-current |
-| 8 | RecipeCooldown | MIT | Minimum delay between `ServerboundPlaceRecipe` packets per player (silent drop, no kick) | `recipes.place-cooldown-ms` | 0 (off) |
-| 9 | RailOptimization | GPL-3.0 | Minecart physics: configurable max-speed multiplier + reduced empty-cart slowdown so powered rail lines hold speed | `rails.optimized-physics` / `max-speed-multiplier` | true / 2.5 |
-| 10 | FerriteCore | LGPL-3.0 | Canonical shared empty property map for property-less block states (thousands of instances at registry init). Note: the heavy blockstate table dedup is already native via Moonrise's `ZeroCollidingReferenceStateTable` | (always on) | — |
-| 11 | Entity view distance class of mods | mixed | Per-entity-type tracking range overrides (blocks), independent of world view distance | `tracking.per-entity-type` | {} |
-| 11b | Structure Layout Optimizer | MIT | Per-(template,rotation) memoization of zero-offset bounding boxes + jigsaw piece lists in SinglePoolElement (ConcurrentHashMap, region-thread safe) | `worldgen.structure-assembly-cache` | true |
-| 11c | FastNoise (subset) | MIT | Zero-alloc int[] histogram replaces map+boxing in PalettedContainer.count hot path | `worldgen.zero-alloc-palette-count` | true |
+| 1 | VMP (verymanyplayers) | MIT | Tracker sync staggering (`update-interval`, round-robin by entity id) + global tracking-range multiplier + per-entity-type range overrides | `tracking.update-interval` / `range-multiplier` / `per-entity-type` | 1 / 1.0 / {} |
+| 2 | Krypton | LGPL-3.0 | Netty `FlushConsolidationHandler(256, true)` inlined at the head of every connection pipeline + eager compression setup (fewer syscall flushes under packet bursts) | (always on) | — |
+| 3 | Lithium | LGPL-3.0 | GoalSelector empty-set fast paths (goal-less entities skip cleanup/update/tick loops entirely) | (always on) | — |
+| 4 | ServerCore | MIT | Per-region block-entity tick budget: overloaded regions spread BE ticks across following ticks; removal checks still run every tick | `blockentities.max-ticks-per-region` | -1 (unlimited) |
+| 5 | Alternate Current (Space Walker) | MIT | Engine **selection**: Paper ships the complete AC redstone engine; AstraMC makes it the default for every world via the ServerLevel hook | `redstone.implementation` | alternate-current |
+| 6 | RecipeCooldown | MIT | Minimum delay between `ServerboundPlaceRecipe` packets per player (silent drop, no kick) | `recipes.place-cooldown-ms` | 0 (off) |
+| 7 | RailOptimization | GPL-3.0 | Batched powered-rail lane updates (flat rails; always on) + minecart physics tuning (reduced empty-cart slowdown always on + configurable max-speed multiplier) | `rails.max-speed-multiplier` | 2.5 |
+| 8 | FerriteCore | LGPL-3.0 | Canonical shared empty property map for property-less block states (thousands of instances at registry init). Note: the heavy blockstate table dedup is already native via Moonrise's `ZeroCollidingReferenceStateTable` | (always on) | — |
+| 9 | Entity view distance class of mods | mixed | Per-entity-type tracking range overrides (blocks), independent of world view distance | `tracking.per-entity-type` | {} |
+| 10 | Structure Layout Optimizer | MIT | Per-(template,rotation) memoization of zero-offset bounding boxes + jigsaw piece lists in SinglePoolElement (ConcurrentHashMap, region-thread safe) | (always on) | — |
+| 11 | FastNoise (subset) | MIT | Zero-alloc int[] histogram replaces map+boxing in PalettedContainer.count hot path | (always on) | — |
 | 12 | AstraMC original | GPLv3 | Universal plugin compatibility: `folia-supported` gate removed, Bukkit scheduler bridged onto region schedulers (sync->global region, async->async, cancellation included) | (always on) | — |
 
 ## Covered by the Folia/Moonrise baseline (no port needed)

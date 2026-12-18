@@ -1,0 +1,107 @@
+name: Build & Smoke Test AstraMC
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout AstraMC
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-folia-1.21.11-${{ hashFiles('scripts/apply_astramc.py', 'server-src/**', 'ports/**') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-folia-1.21.11-
+
+      - name: Clone upstream Folia (ver/1.21.11)
+        run: |
+          mkdir -p server-fork
+          git clone --filter=blob:none --branch ver/1.21.11 https://github.com/PaperMC/Folia.git server-fork/Folia
+          cd server-fork/Folia
+          git config user.name "AstraMC CI"
+          git config user.email "ci@astramc.local"
+
+      - name: Apply upstream Folia patches
+        working-directory: server-fork/Folia
+        run: |
+          ./gradlew applyAllPatches --no-daemon --console=plain -Dorg.gradle.jvmargs="-Xmx4g -XX:+UseG1GC"
+
+      - name: Apply AstraMC unified patches
+        run: |
+          python3 scripts/apply_astramc.py --fork-dir server-fork/Folia
+
+      - name: Build Mojmap Paperclip Jar
+        working-directory: server-fork/Folia
+        run: |
+          ./gradlew createMojmapPaperclipJar --no-daemon --console=plain -Dorg.gradle.jvmargs="-Xmx4g -XX:+UseG1GC"
+
+      - name: Smoke test server boot
+        run: |
+          mkdir -p run-test
+          JAR=$(find server-fork/Folia/folia-server/build/libs -maxdepth 1 -name '*paperclip*.jar' | head -n 1)
+          echo "Testing jar: $JAR"
+          test -n "$JAR"
+          cp "$JAR" run-test/astramc.jar
+          echo "eula=true" > run-test/eula.txt
+
+          cd run-test
+          mkfifo console.in || true
+          tail -f console.in | java -Xms1G -Xmx2G -jar astramc.jar nogui > boot.log 2>&1 &
+          SRV_PID=$!
+
+          DONE=0
+          for i in $(seq 1 120); do
+            if grep -qE "Done \(" boot.log; then
+              DONE=1
+              break
+            fi
+            if ! kill -0 "$SRV_PID" 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          echo "stop" > console.in || true
+          sleep 3
+          kill "$SRV_PID" 2>/dev/null || true
+          wait "$SRV_PID" 2>/dev/null || true
+
+          echo "=== Boot Log (tail) ==="
+          tail -n 60 boot.log
+
+          if [ "$DONE" -ne 1 ]; then
+            echo "ERROR: Server failed to boot"
+            exit 1
+          fi
+
+          grep -q "AstraMC: config loaded" boot.log || { echo "ERROR: AstraConfig.init() did not run"; exit 1; }
+          if grep -q "ClassCastException" boot.log; then
+            echo "ERROR: ClassCastException during boot"
+            exit 1
+          fi
+          echo "Smoke test passed!"
+
+      - name: Upload Paperclip Jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: AstraMC-1.21.11-paperclip-mojmap
+          path: server-fork/Folia/folia-server/build/libs/*paperclip*.jar

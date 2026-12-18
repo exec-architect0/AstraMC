@@ -21,7 +21,7 @@ Folia's `folia-supported` gate is removed: legacy plugins load unconditionally, 
 
 ## Native optimization ports
 
-Fabric-server optimizations re-implemented in-tree (no Fabric runtime): rails & minecart physics, Krypton-style network flush consolidation, Lithium-style AI, ServerCore-style block-entity budgets, VMP-style tracking, FerriteCore-style blockstate dedup, Clumps orb merging, FastNoise worldgen fill, Alternate Current redstone, SLO structure assembly, and more — every one config-gated via `config/astra.yml` (or always-on where marked). The full ledger with mechanisms and licenses: [docs/PORTS.md](docs/PORTS.md).
+Fabric-server optimizations re-implemented in-tree (no Fabric runtime) as **always-on** core invariants: rails & minecart physics, Krypton-style network flush consolidation, Lithium-style AI goal fast paths, ServerCore-style block-entity budgets, VMP-style tracking, FerriteCore-style blockstate dedup, FastNoise worldgen palette counting, Alternate Current redstone, SLO structure assembly, and more — with gameplay/throttling knobs in `config/astramc.yml`. The full ledger with mechanisms and licenses: [docs/PORTS.md](docs/PORTS.md).
 
 **GC policy:** no JVM flags, no collector profiles, no launch modes — allocation work is minimized *in code* (pooling, zero-alloc hot paths, caching). The runner picks any GC.
 
@@ -38,17 +38,16 @@ Drop it in as a custom jar (Aternos: "custom jar" upload), accept the EULA, boot
 The fork is produced from upstream Folia ver/1.21.11 plus the appliers in `scripts/` (no decompiled tree is committed — the build regenerates it via paperweight):
 
 ```bash
-scripts/rebuild_env.sh          # stage 1: JDK 21 + Folia clone + gradle home; stage 2: bootstrap
-scripts/resume_pipeline.sh      # JST shim install (required after bootstrap)
+git clone --filter=blob:none --branch ver/1.21.11 https://github.com/PaperMC/Folia.git server-fork/Folia
 cd server-fork/Folia
-./gradlew applyAllPatches --no-daemon --console=plain \
-    --init-script /home/z/my-project/scripts/neutralize.init.gradle.kts
-python3 scripts/astra_apply_compat.py
-python3 scripts/astra_ports_v2.py && python3 scripts/astra_ports_v3.py && python3 scripts/astra_ports_v4.py
+./gradlew applyAllPatches --no-daemon --console=plain
+cd ../..
+python3 scripts/apply_astramc.py --fork-dir server-fork/Folia
+cd server-fork/Folia
 ./gradlew createMojmapPaperclipJar --no-daemon --console=plain
 ```
 
-`ports/` holds the payload sources the appliers splice in (`AstraConfig.java.full`, rail/physics payloads, `AstraFlushConsolidator`); `server-src/` mirrors the classes that land in the fork.
+`ports/` holds `PoweredRailBlock.java.ported` and `server-src/` holds `io.papermc.astramc.AstraConfig`, both applied by `scripts/apply_astramc.py`.
 
 ## Repo map
 
