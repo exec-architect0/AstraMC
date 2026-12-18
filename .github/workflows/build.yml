@@ -34,11 +34,10 @@ jobs:
 
       - name: Clone upstream Folia (ver/1.21.11)
         run: |
+          git config --global user.name "AstraMC CI"
+          git config --global user.email "ci@astramc.local"
           mkdir -p server-fork
           git clone --filter=blob:none --branch ver/1.21.11 https://github.com/PaperMC/Folia.git server-fork/Folia
-          cd server-fork/Folia
-          git config user.name "AstraMC CI"
-          git config user.email "ci@astramc.local"
 
       - name: Apply upstream Folia patches
         working-directory: server-fork/Folia
