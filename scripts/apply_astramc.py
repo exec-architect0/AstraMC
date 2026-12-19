@@ -28,17 +28,10 @@ def edit(base: Path, relpath: str, old: str, new: str) -> None:
     p = base / relpath
     src = p.read_text(encoding="utf-8")
 
-    marker = next((ln.strip() for ln in new.strip().splitlines() if "AstraMC" in ln), new[:40])
-    if "AstraMC" in marker and marker in src:
-        skipped += 1
-        return
-
-    suffix = new[len(old):] if new.startswith(old) else new
-    if suffix.strip() and suffix in src:
-        skipped += 1
-        return
-
-    if new in src and old not in src:
+    # Idempotent: the full replacement block is the applied marker. Matching on
+    # a short "AstraMC" line is unsafe because two distinct edits in the same
+    # file can introduce the same comment (e.g. two no-op replacements).
+    if new in src:
         skipped += 1
         return
 
@@ -120,12 +113,12 @@ def apply_compat(ps_dir: Path, folia_server_dir: Path) -> None:
         (
             "org/bukkit/craftbukkit/CraftServer.java",
             "        this.spark.registerCommandBeforePlugins(this); // Paper - spark\n",
-            "        // AstraMC - spark removed: command registration no-op\n",
+            "        // AstraMC - spark removed: registerCommandBeforePlugins is a no-op\n",
         ),
         (
             "org/bukkit/craftbukkit/CraftServer.java",
             "        this.spark.registerCommandAfterPlugins(this); // Paper - spark\n",
-            "        // AstraMC - spark removed: command registration no-op\n",
+            "        // AstraMC - spark removed: registerCommandAfterPlugins is a no-op\n",
         ),
     ]
 
@@ -307,28 +300,6 @@ public final class SparksFly {
     else:
         skipped += 1
 
-    # Adventure-aware resource-pack prompt chain
-    for rel, old, new in [
-        (
-            "org/bukkit/craftbukkit/CraftServer.java",
-            'return this.getServer().getServerResourcePack().map(MinecraftServer.ServerResourcePackInfo::prompt).map(CraftChatMessage::fromComponent).orElse("");',
-            'return this.getServer().getServerResourcePack().map(MinecraftServer.ServerResourcePackInfo::prompt).map(prompt -> net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText().serialize(prompt)).orElse("");',
-        ),
-        (
-            "org/bukkit/craftbukkit/packs/CraftResourcePack.java",
-            'return (this.handle.prompt() == null) ? "" : CraftChatMessage.fromComponent(this.handle.prompt());',
-            'return (this.handle.prompt() == null) ? "" : net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText().serialize(this.handle.prompt());',
-        ),
-    ]:
-        p = ps_dir / rel
-        if p.exists():
-            s = p.read_text(encoding="utf-8")
-            if old in s:
-                p.write_text(s.replace(old, new), encoding="utf-8")
-                applied += 1
-            elif new in s:
-                skipped += 1
-
 
 def apply_core_optimizations(mc_dir: Path, ps_dir: Path) -> None:
     # 0. AstraConfig (unified core configuration) + Main.main() initialization hook
@@ -400,21 +371,21 @@ def apply_core_optimizations(mc_dir: Path, ps_dir: Path) -> None:
     edit(
         mc_dir,
         "net/minecraft/server/network/ServerLoginPacketListenerImpl.java",
-        """         if (this.server.getCompressionThreshold() >= 0 && !this.connection.isMemoryConnection()) {
-            this.connection
-               .send(
-                  new ClientboundLoginCompressionPacket(this.server.getCompressionThreshold()),
-                  PacketSendListener.thenRun(() -> this.connection.setupCompression(this.server.getCompressionThreshold(), true))
-               );
-         }""",
-        """         if (this.server.getCompressionThreshold() >= 0 && !this.connection.isMemoryConnection()) {
-            // AstraMC start - Krypton-inspired flush consolidation: compression pipeline setup
-            // runs inline right after enqueueing the set-compression packet so subsequent writes
-            // never bypass the compression encoder while flushes are consolidated.
-            this.connection.send(new ClientboundLoginCompressionPacket(this.server.getCompressionThreshold()));
-            this.connection.setupCompression(this.server.getCompressionThreshold(), true);
-            // AstraMC end - Krypton-inspired flush consolidation compression ordering
-         }""",
+        """            if (this.server.getCompressionThreshold() >= 0 && !this.connection.isMemoryConnection()) {
+                this.connection
+                    .send(
+                        new ClientboundLoginCompressionPacket(this.server.getCompressionThreshold()),
+                        PacketSendListener.thenRun(() -> this.connection.setupCompression(this.server.getCompressionThreshold(), true))
+                    );
+            }""",
+        """            if (this.server.getCompressionThreshold() >= 0 && !this.connection.isMemoryConnection()) {
+                // AstraMC start - Krypton-inspired flush consolidation: compression pipeline setup
+                // runs inline right after enqueueing the set-compression packet so subsequent writes
+                // never bypass the compression encoder while flushes are consolidated.
+                this.connection.send(new ClientboundLoginCompressionPacket(this.server.getCompressionThreshold()));
+                this.connection.setupCompression(this.server.getCompressionThreshold(), true);
+                // AstraMC end - Krypton-inspired flush consolidation compression ordering
+            }""",
     )
 
     # 6. Lithium: goal selector empty-set fast paths (always-on)
@@ -453,54 +424,57 @@ def apply_core_optimizations(mc_dir: Path, ps_dir: Path) -> None:
     edit(
         mc_dir,
         "net/minecraft/world/level/Level.java",
-        """            for (int i = 0; i < blockEntityTickers.size(); i++) {
-                TickingBlockEntity tickingBlockEntity = (TickingBlockEntity)blockEntityTickers.get(i);
-                if (tickingBlockEntity.isRemoved()) {
-                    toRemove.add(tickingBlockEntity);
-                } else if (runsNormally && this.shouldTickBlocksAt(tickingBlockEntity.getPos())) {
+        """        for (int i = 0; i < blockEntityTickers.size(); i++) { // Paper - Disable tick limiters // Folia - regionised ticking
+            TickingBlockEntity tickingBlockEntity = blockEntityTickers.get(i); // Folia - regionised ticking
+            // Spigot end
+            if (tickingBlockEntity.isRemoved()) {
+                toRemove.add(tickingBlockEntity); // Paper - Fix MC-117075; use removeAll
+            } else if (runsNormally && this.shouldTickBlocksAt(tickingBlockEntity.getPos())) {
+                tickingBlockEntity.tick();
+                // Paper start - rewrite chunk system
+                if ((++tickedEntities & 7) == 0) {
+                    ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)(Level)(Object)this).moonrise$midTickTasks();
+                }
+                // Paper end - rewrite chunk system
+            }
+        }""",
+        """        // AstraMC start - ServerCore-inspired per-region block entity tick budget
+        // Overloaded regions spread block entity ticks across following ticks
+        // (round-robin window over the ticker list); removal checks still run
+        // for every ticker every tick. budget <= 0 = unlimited.
+        final int uniBeBudget = io.papermc.astramc.AstraConfig.get().blockEntities().maxTicksPerRegion();
+        final boolean uniBudgeted = uniBeBudget > 0 && blockEntityTickers.size() > uniBeBudget;
+        final int uniBeCursor = uniBudgeted ? regionizedWorldData.astraBeTickCursor : 0;
+        final int uniBeSize = blockEntityTickers.size();
+        for (int i = 0; i < uniBeSize; i++) {
+            TickingBlockEntity tickingBlockEntity = blockEntityTickers.get(i);
+            if (tickingBlockEntity.isRemoved()) {
+                toRemove.add(tickingBlockEntity);
+            } else if (runsNormally && this.shouldTickBlocksAt(tickingBlockEntity.getPos())) {
+                if (!uniBudgeted) {
                     tickingBlockEntity.tick();
                     if ((++tickedEntities & 7) == 0) {
                         this.moonrise$midTickTasks();
                     }
-                }
-            }""",
-        """            // AstraMC start - ServerCore-inspired per-region block entity tick budget
-            // Overloaded regions spread block entity ticks across following ticks
-            // (round-robin window over the ticker list); removal checks still run
-            // for every ticker every tick. budget <= 0 = unlimited.
-            final int uniBeBudget = io.papermc.astramc.AstraConfig.get().blockEntities().maxTicksPerRegion();
-            final boolean uniBudgeted = uniBeBudget > 0 && blockEntityTickers.size() > uniBeBudget;
-            final int uniBeCursor = uniBudgeted ? regionizedWorldData.astraBeTickCursor : 0;
-            final int uniBeSize = blockEntityTickers.size();
-            for (int i = 0; i < uniBeSize; i++) {
-                TickingBlockEntity tickingBlockEntity = (TickingBlockEntity)blockEntityTickers.get(i);
-                if (tickingBlockEntity.isRemoved()) {
-                    toRemove.add(tickingBlockEntity);
-                } else if (runsNormally && this.shouldTickBlocksAt(tickingBlockEntity.getPos())) {
-                    if (!uniBudgeted) {
+                } else {
+                    int uniRel = i - uniBeCursor;
+                    if (uniRel < 0) {
+                        uniRel += uniBeSize;
+                    }
+                    if (uniRel < uniBeBudget) {
                         tickingBlockEntity.tick();
                         if ((++tickedEntities & 7) == 0) {
                             this.moonrise$midTickTasks();
                         }
-                    } else {
-                        int uniRel = i - uniBeCursor;
-                        if (uniRel < 0) {
-                            uniRel += uniBeSize;
-                        }
-                        if (uniRel < uniBeBudget) {
-                            tickingBlockEntity.tick();
-                            if ((++tickedEntities & 7) == 0) {
-                                this.moonrise$midTickTasks();
-                            }
-                        }
                     }
                 }
             }
+        }
 
-            if (uniBudgeted) {
-                regionizedWorldData.astraBeTickCursor = (uniBeCursor + uniBeBudget) % Math.max(1, uniBeSize);
-            }
-            // AstraMC end - ServerCore-inspired per-region block entity tick budget""",
+        if (uniBudgeted) {
+            regionizedWorldData.astraBeTickCursor = (uniBeCursor + uniBeBudget) % Math.max(1, uniBeSize);
+        }
+        // AstraMC end - ServerCore-inspired per-region block entity tick budget""",
     )
     edit(
         mc_dir,
@@ -548,87 +522,89 @@ def apply_core_optimizations(mc_dir: Path, ps_dir: Path) -> None:
     edit(
         mc_dir,
         "net/minecraft/server/level/ChunkMap.java",
-        """                int i = type.clientTrackingRange() * 16;
-                i = TrackingRange.getEntityTrackingRange(entity, i);
-                if (i != 0) {""",
-        """                int i = type.clientTrackingRange() * 16;
-                i = TrackingRange.getEntityTrackingRange(entity, i);
-                // AstraMC start - VMP/entity-view-distance-inspired tracking range control
-                final Integer uniRangeOverride = io.papermc.astramc.AstraConfig.get().tracking().resolved().get(type);
-                if (uniRangeOverride != null) {
-                    i = uniRangeOverride;
-                } else {
-                    final double uniMult = io.papermc.astramc.AstraConfig.get().tracking().rangeMultiplier();
-                    if (uniMult != 1.0D) {
-                        i = Math.max(0, (int)Math.round(i * uniMult));
-                    }
+        """            EntityType<?> type = entity.getType();
+            int i = type.clientTrackingRange() * 16;
+            i = org.spigotmc.TrackingRange.getEntityTrackingRange(entity, i); // Spigot
+            if (i != 0) {""",
+        """            EntityType<?> type = entity.getType();
+            int i = type.clientTrackingRange() * 16;
+            i = org.spigotmc.TrackingRange.getEntityTrackingRange(entity, i); // Spigot
+            // AstraMC start - VMP/entity-view-distance-inspired tracking range control
+            final Integer uniRangeOverride = io.papermc.astramc.AstraConfig.get().tracking().resolved().get(type);
+            if (uniRangeOverride != null) {
+                i = uniRangeOverride;
+            } else {
+                final double uniMult = io.papermc.astramc.AstraConfig.get().tracking().rangeMultiplier();
+                if (uniMult != 1.0D) {
+                    i = Math.max(0, (int)Math.round(i * uniMult));
                 }
-                // AstraMC end - VMP/entity-view-distance-inspired tracking range control
-                if (i != 0) {""",
+            }
+            // AstraMC end - VMP/entity-view-distance-inspired tracking range control
+            if (i != 0) {""",
     )
     edit(
         mc_dir,
         "net/minecraft/server/level/ChunkMap.java",
-        """            int totalEntities;
-            for (int len = totalEntities = trackerEntities.size(); i < len; i++) {
-                Entity entity = trackerEntitiesRaw[i];
-                ChunkMap.TrackedEntity tracker = entity.moonrise$getTrackedEntity();
-                if (tracker != null) {
-                    tracker.moonrise$tick(nearbyPlayers.getChunk(entity.chunkPosition()));
-                    if (tracker.moonrise$hasPlayers() || entity.moonrise$getChunkStatus().isOrAfter(FullChunkStatus.ENTITY_TICKING)) {
-                        tracker.serverEntity.sendChanges();
-                    }
-                }
-            }""",
-        """            int totalEntities;
-            // AstraMC start - VMP-inspired tracker sync staggering (round-robin by entity id)
-            final int uniInterval = io.papermc.astramc.AstraConfig.get().tracking().updateInterval();
-            for (int len = totalEntities = trackerEntities.size(); i < len; i++) {
-                Entity entity = trackerEntitiesRaw[i];
-                ChunkMap.TrackedEntity tracker = entity.moonrise$getTrackedEntity();
-                if (tracker != null) {
-                    tracker.moonrise$tick(nearbyPlayers.getChunk(entity.chunkPosition()));
-                    final boolean uniSend = uniInterval <= 1
-                        || (worldData.astraTrackerTickCounter + entity.getId()) % uniInterval == 0;
-                    if (uniSend && (tracker.moonrise$hasPlayers() || entity.moonrise$getChunkStatus().isOrAfter(FullChunkStatus.ENTITY_TICKING))) {
-                        tracker.serverEntity.sendChanges();
-                    }
-                }
+        """        for (int i = 0, len = totalEntities = trackerEntities.size(); i < len; ++i) { // Folia - region threading
+            final Entity entity = trackerEntitiesRaw[i];
+            final ChunkMap.TrackedEntity tracker = ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerEntity)entity).moonrise$getTrackedEntity();
+            if (tracker == null) {
+                continue;
             }
+            ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerTrackedEntity)tracker).moonrise$tick(nearbyPlayers.getChunk(entity.chunkPosition())); // Folia - region threading
+            if (((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerTrackedEntity)tracker).moonrise$hasPlayers()
+                || ((ca.spottedleaf.moonrise.patches.chunk_system.entity.ChunkSystemEntity)entity).moonrise$getChunkStatus().isOrAfter(FullChunkStatus.ENTITY_TICKING)) {
+                tracker.serverEntity.sendChanges();
+            }
+        }""",
+        """        // AstraMC start - VMP-inspired tracker sync staggering (round-robin by entity id)
+        final int uniInterval = io.papermc.astramc.AstraConfig.get().tracking().updateInterval();
+        for (int i = 0, len = totalEntities = trackerEntities.size(); i < len; ++i) { // Folia - region threading
+            final Entity entity = trackerEntitiesRaw[i];
+            final ChunkMap.TrackedEntity tracker = ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerEntity)entity).moonrise$getTrackedEntity();
+            if (tracker == null) {
+                continue;
+            }
+            ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerTrackedEntity)tracker).moonrise$tick(nearbyPlayers.getChunk(entity.chunkPosition())); // Folia - region threading
+            final boolean uniSend = uniInterval <= 1
+                || (worldData.astraTrackerTickCounter + entity.getId()) % uniInterval == 0;
+            if (uniSend && (((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerTrackedEntity)tracker).moonrise$hasPlayers()
+                || ((ca.spottedleaf.moonrise.patches.chunk_system.entity.ChunkSystemEntity)entity).moonrise$getChunkStatus().isOrAfter(FullChunkStatus.ENTITY_TICKING))) {
+                tracker.serverEntity.sendChanges();
+            }
+        }
 
-            if (uniInterval > 1) {
-                worldData.astraTrackerTickCounter++;
-            }
-            // AstraMC end - VMP-inspired tracker sync staggering""",
+        if (uniInterval > 1) {
+            worldData.astraTrackerTickCounter++;
+        }
+        // AstraMC end - VMP-inspired tracker sync staggering""",
     )
 
     # 10. RecipeCooldown: per-player pacing field + silent-drop guard
     edit(
         mc_dir,
         "net/minecraft/server/network/ServerGamePacketListenerImpl.java",
-        """    private final TickThrottler recipeSpamPackets = new TickThrottler(
-        GlobalConfiguration.get().spamLimiter.recipeSpamIncrement, GlobalConfiguration.get().spamLimiter.recipeSpamLimit
-    );""",
-        """    private final TickThrottler recipeSpamPackets = new TickThrottler(
-        GlobalConfiguration.get().spamLimiter.recipeSpamIncrement, GlobalConfiguration.get().spamLimiter.recipeSpamLimit
-    );
+        """    private final TickThrottler recipeSpamPackets = new TickThrottler(io.papermc.paper.configuration.GlobalConfiguration.get().spamLimiter.recipeSpamIncrement, io.papermc.paper.configuration.GlobalConfiguration.get().spamLimiter.recipeSpamLimit);""",
+        """    private final TickThrottler recipeSpamPackets = new TickThrottler(io.papermc.paper.configuration.GlobalConfiguration.get().spamLimiter.recipeSpamIncrement, io.papermc.paper.configuration.GlobalConfiguration.get().spamLimiter.recipeSpamLimit);
     public long astraLastRecipePlaceMs = 0L; // AstraMC - RecipeCooldown-inspired per-player pacing""",
     )
     edit(
         mc_dir,
         "net/minecraft/server/network/ServerGamePacketListenerImpl.java",
-        """            PacketUtils.ensureRunningOnSameThread(packet, this, this.player.level());
-            this.player.resetLastActionTime();""",
-        """            PacketUtils.ensureRunningOnSameThread(packet, this, this.player.level());
-            // AstraMC start - RecipeCooldown-inspired minimum interval between recipe placements
-            final long uniNowMs = System.nanoTime() / 1_000_000L;
-            final int uniCooldown = io.papermc.astramc.AstraConfig.get().recipes().placeCooldownMs();
-            if (uniCooldown > 0 && uniNowMs - this.astraLastRecipePlaceMs < uniCooldown) {
-                return; // silently drop (never kick) - RecipeCooldown semantics
-            }
-            this.astraLastRecipePlaceMs = uniNowMs;
-            // AstraMC end - RecipeCooldown-inspired minimum interval between recipe placements
-            this.player.resetLastActionTime();""",
+        """        PacketUtils.ensureRunningOnSameThread(packet, this, this.player.level());
+        this.player.resetLastActionTime();
+        if (!this.player.isSpectator() && this.player.containerMenu.containerId == packet.containerId()) {""",
+        """        PacketUtils.ensureRunningOnSameThread(packet, this, this.player.level());
+        // AstraMC start - RecipeCooldown-inspired minimum interval between recipe placements
+        final long uniNowMs = System.nanoTime() / 1_000_000L;
+        final int uniCooldown = io.papermc.astramc.AstraConfig.get().recipes().placeCooldownMs();
+        if (uniCooldown > 0 && uniNowMs - this.astraLastRecipePlaceMs < uniCooldown) {
+            return; // silently drop (never kick) - RecipeCooldown semantics
+        }
+        this.astraLastRecipePlaceMs = uniNowMs;
+        // AstraMC end - RecipeCooldown-inspired minimum interval between recipe placements
+        this.player.resetLastActionTime();
+        if (!this.player.isSpectator() && this.player.containerMenu.containerId == packet.containerId()) {""",
     )
 
     # 11. SLO: per-element caches in SinglePoolElement (always-on for BlockPos.ZERO)
@@ -645,30 +621,30 @@ def apply_core_optimizations(mc_dir: Path, ps_dir: Path) -> None:
     // deterministic BlockPos.ZERO lookups (palette choice in getJigsaws is seeded
     // by Mth.getSeed(ZERO), so the result is a pure function of (template, rotation)).
     private final java.util.concurrent.ConcurrentHashMap<Rotation, BoundingBox> uni$zeroBoundingBoxCache = new java.util.concurrent.ConcurrentHashMap<>();
-    private final java.util.concurrent.ConcurrentHashMap<Rotation, java.util.List<JigsawBlockInfo>> uni$zeroJigsawsCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<Rotation, java.util.List<StructureTemplate.JigsawBlockInfo>> uni$zeroJigsawsCache = new java.util.concurrent.ConcurrentHashMap<>();
     // AstraMC end - SLO-inspired structure assembly caches""",
     )
     edit(
         mc_dir,
         "net/minecraft/world/level/levelgen/structure/pools/SinglePoolElement.java",
-        """        List<JigsawBlockInfo> jigsaws = this.getTemplate(structureTemplateManager).getJigsaws(pos, rotation);
+        """        List<StructureTemplate.JigsawBlockInfo> jigsaws = this.getTemplate(structureTemplateManager).getJigsaws(pos, rotation);
         Util.shuffle(jigsaws, random);
         sortBySelectionPriority(jigsaws);
         return jigsaws;""",
         """        // AstraMC start - SLO-inspired jigsaw block cache (always-on)
         if (pos.equals(BlockPos.ZERO)) {
-            java.util.List<JigsawBlockInfo> uniBase = this.uni$zeroJigsawsCache.get(rotation);
+            java.util.List<StructureTemplate.JigsawBlockInfo> uniBase = this.uni$zeroJigsawsCache.get(rotation);
             if (uniBase == null) {
                 uniBase = this.getTemplate(structureTemplateManager).getJigsaws(BlockPos.ZERO, rotation);
                 this.uni$zeroJigsawsCache.put(rotation, uniBase);
             }
-            List<JigsawBlockInfo> jigsaws = new java.util.ArrayList<>(uniBase);
+            List<StructureTemplate.JigsawBlockInfo> jigsaws = new java.util.ArrayList<>(uniBase);
             Util.shuffle(jigsaws, random);
             sortBySelectionPriority(jigsaws);
             return jigsaws;
         }
         // AstraMC end - SLO-inspired jigsaw block cache
-        List<JigsawBlockInfo> jigsaws = this.getTemplate(structureTemplateManager).getJigsaws(pos, rotation);
+        List<StructureTemplate.JigsawBlockInfo> jigsaws = this.getTemplate(structureTemplateManager).getJigsaws(pos, rotation);
         Util.shuffle(jigsaws, random);
         sortBySelectionPriority(jigsaws);
         return jigsaws;""",
