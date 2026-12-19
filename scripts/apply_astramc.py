@@ -42,11 +42,19 @@ def edit(base: Path, relpath: str, old: str, new: str) -> None:
 
 def copy_if_absent(src: Path, dst: Path, marker: str) -> None:
     global applied, skipped
-    if dst.exists() and marker in dst.read_text(encoding="utf-8"):
-        skipped += 1
-        return
+    content = src.read_text(encoding="utf-8")
+    if dst.exists():
+        dst_content = dst.read_text(encoding="utf-8")
+        if marker in dst_content:
+            if dst_content == content:
+                skipped += 1
+                return
+            # Canonical source updated: keep the installed copy in sync.
+            dst.write_text(content, encoding="utf-8")
+            applied += 1
+            return
     dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src, dst)
+    dst.write_text(content, encoding="utf-8")
     applied += 1
 
 
@@ -141,33 +149,46 @@ def apply_compat(ps_dir: Path, folia_server_dir: Path) -> None:
 '''
     handle_new = '''    protected CraftTask handle(final CraftTask task, final long delay) { // Paper
         // AstraMC start - universal plugin compatibility: bridge legacy Bukkit scheduler onto region schedulers
-        if (this.isAsyncScheduler || !task.isSync()) {
-            final org.bukkit.plugin.Plugin plugin = task.getOwner() != null ? task.getOwner() : uni$nullOwner();
-            final long delayTicks = Math.max(0L, delay);
-            final long periodTicks = task.getPeriod();
-            if (periodTicks > 0) {
-                org.bukkit.Bukkit.getAsyncScheduler().runAtFixedRate(plugin, st -> this.uni$runOrSkip(task),
-                    Math.max(1L, delayTicks * 50L), Math.max(1L, periodTicks * 50L), java.util.concurrent.TimeUnit.MILLISECONDS);
-            } else if (delayTicks > 0) {
-                org.bukkit.Bukkit.getAsyncScheduler().runDelayed(plugin, st -> this.uni$runOrSkip(task),
-                    delayTicks * 50L, java.util.concurrent.TimeUnit.MILLISECONDS);
-            } else {
-                org.bukkit.Bukkit.getAsyncScheduler().runNow(plugin, st -> this.uni$runOrSkip(task));
+        final org.bukkit.plugin.Plugin plugin = task.getOwner() != null ? task.getOwner() : uni$nullOwner();
+        final long delayTicks = Math.max(0L, delay);
+        final long periodTicks = task.getPeriod();
+        final Uni$FoliaBridge bridge = new Uni$FoliaBridge(task);
+        this.runners.put(task.getTaskId(), task);
+        this.uni$bridges.put(task.getTaskId(), bridge);
+        final java.util.function.Consumer<io.papermc.paper.threadedregions.scheduler.ScheduledTask> run =
+            st -> this.uni$runOrSkip(task, bridge);
+        synchronized (bridge) {
+            if (task.getPeriod() == CraftTask.CANCEL) {
+                this.runners.remove(task.getTaskId(), task);
+                this.uni$bridges.remove(task.getTaskId(), bridge);
+                return task;
             }
-        } else {
-            final org.bukkit.plugin.Plugin plugin = task.getOwner() != null ? task.getOwner() : uni$nullOwner();
-            final long delayTicks = Math.max(0L, delay);
-            final long periodTicks = task.getPeriod();
-            if (periodTicks > 0) {
-                org.bukkit.Bukkit.getGlobalRegionScheduler().runAtFixedRate(plugin, st -> this.uni$runOrSkip(task),
-                    Math.max(1L, delayTicks), periodTicks);
-            } else if (delayTicks > 0) {
-                org.bukkit.Bukkit.getGlobalRegionScheduler().runDelayed(plugin, st -> this.uni$runOrSkip(task), delayTicks);
+            final io.papermc.paper.threadedregions.scheduler.ScheduledTask scheduled;
+            if (this.isAsyncScheduler || !task.isSync()) {
+                if (periodTicks > 0) {
+                    scheduled = org.bukkit.Bukkit.getAsyncScheduler().runAtFixedRate(plugin, run,
+                        Math.max(1L, delayTicks * 50L), Math.max(1L, periodTicks * 50L), java.util.concurrent.TimeUnit.MILLISECONDS);
+                } else if (delayTicks > 0) {
+                    scheduled = org.bukkit.Bukkit.getAsyncScheduler().runDelayed(plugin, run,
+                        delayTicks * 50L, java.util.concurrent.TimeUnit.MILLISECONDS);
+                } else {
+                    scheduled = org.bukkit.Bukkit.getAsyncScheduler().runNow(plugin, run);
+                }
             } else {
-                org.bukkit.Bukkit.getGlobalRegionScheduler().execute(plugin, () -> this.uni$runOrSkip(task));
+                if (periodTicks > 0) {
+                    scheduled = org.bukkit.Bukkit.getGlobalRegionScheduler().runAtFixedRate(plugin, run,
+                        Math.max(1L, delayTicks), periodTicks);
+                } else if (delayTicks > 0) {
+                    scheduled = org.bukkit.Bukkit.getGlobalRegionScheduler().runDelayed(plugin, run, delayTicks);
+                } else {
+                    scheduled = org.bukkit.Bukkit.getGlobalRegionScheduler().run(plugin, run);
+                }
+            }
+            bridge.scheduled = scheduled;
+            if (task.getPeriod() == CraftTask.CANCEL) {
+                this.uni$cancelFoliaBridge(bridge);
             }
         }
-        this.runners.put(task.getTaskId(), task);
         return task;
         // AstraMC end - universal plugin compatibility
     }
@@ -193,16 +214,66 @@ def apply_compat(ps_dir: Path, folia_server_dir: Path) -> None:
         return p;
     }
 
-    private void uni$runOrSkip(final CraftTask task) {
-        if (task.getPeriod() == CraftTask.CANCEL) {
-            this.runners.remove(task.getTaskId(), task);
-            return;
+    private static final class Uni$FoliaBridge {
+        final CraftTask task;
+        volatile io.papermc.paper.threadedregions.scheduler.ScheduledTask scheduled;
+
+        Uni$FoliaBridge(final CraftTask task) {
+            this.task = task;
+        }
+    }
+
+    private void uni$runOrSkip(final CraftTask task, final Uni$FoliaBridge bridge) {
+        final boolean sync = task.isSync();
+        if (sync) {
+            this.currentTask = task;
         }
         try {
+            if (task.getPeriod() == CraftTask.CANCEL) {
+                this.uni$cancelFoliaBridge(bridge);
+                return;
+            }
             task.run();
         } finally {
-            if (task.getPeriod() <= CraftTask.NO_REPEATING) {
+            final long period = task.getPeriod();
+            if (period <= CraftTask.NO_REPEATING) {
                 this.runners.remove(task.getTaskId(), task);
+                this.uni$bridges.remove(task.getTaskId(), bridge);
+                if (period == CraftTask.CANCEL) {
+                    this.uni$cancelFoliaBridge(bridge);
+                }
+            }
+            if (sync && this.currentTask == task) {
+                this.currentTask = null;
+            }
+        }
+    }
+
+    private void uni$cancelFoliaTask(final int taskId, final CraftTask task) {
+        if (task != null) {
+            task.cancel0();
+        }
+        final Uni$FoliaBridge bridge = this.uni$bridges.get(taskId);
+        if (bridge != null) {
+            this.uni$cancelFoliaBridge(bridge);
+        }
+    }
+
+    private void uni$cancelFoliaBridge(final Uni$FoliaBridge bridge) {
+        final io.papermc.paper.threadedregions.scheduler.ScheduledTask scheduled;
+        synchronized (bridge) {
+            scheduled = bridge.scheduled;
+            if (scheduled == null) {
+                return;
+            }
+            final io.papermc.paper.threadedregions.scheduler.ScheduledTask.CancelledState state = scheduled.cancel();
+            switch (state) {
+                case CANCELLED_BY_CALLER, CANCELLED_ALREADY, ALREADY_EXECUTED -> {
+                    this.runners.remove(bridge.task.getTaskId(), bridge.task);
+                    this.uni$bridges.remove(bridge.task.getTaskId(), bridge);
+                }
+                default -> {
+                }
             }
         }
     }
@@ -210,12 +281,154 @@ def apply_compat(ps_dir: Path, folia_server_dir: Path) -> None:
 '''
     cs = ps_dir / "org/bukkit/craftbukkit/scheduler/CraftScheduler.java"
     cs_src = cs.read_text(encoding="utf-8")
-    if "uni$runOrSkip" not in cs_src:
-        assert handle_old in cs_src, "CraftScheduler handle anchor missing"
-        cs.write_text(cs_src.replace(handle_old, handle_new, 1), encoding="utf-8")
+    if "Uni$FoliaBridge" not in cs_src:
+        if "AstraMC start - universal plugin compatibility: bridge legacy" in cs_src:
+            # Migrate bridge emitted by an earlier hermetic applier revision.
+            start = cs_src.index(
+                "    protected CraftTask handle(final CraftTask task, final long delay) { // Paper\n"
+                "        // AstraMC start - universal plugin compatibility: bridge legacy"
+            )
+            marker = "    // AstraMC end - universal plugin compatibility\n"
+            end = cs_src.index(marker, cs_src.index("private void uni$runOrSkip", start)) + len(marker)
+            cs_src = cs_src[:start] + handle_new + cs_src[end:]
+        else:
+            assert handle_old in cs_src, "CraftScheduler handle anchor missing"
+            cs_src = cs_src.replace(handle_old, handle_new, 1)
+        cs.write_text(cs_src, encoding="utf-8")
         applied += 1
     else:
         skipped += 1
+
+    edit(
+        ps_dir,
+        "org/bukkit/craftbukkit/scheduler/CraftScheduler.java",
+        "    final ConcurrentHashMap<Integer, CraftTask> runners = new ConcurrentHashMap<Integer, CraftTask>(); // Paper\n"
+        "    /**\n"
+        "     * The sync task that is currently running on the main thread.\n",
+        "    final ConcurrentHashMap<Integer, CraftTask> runners = new ConcurrentHashMap<Integer, CraftTask>(); // Paper\n"
+        "    // AstraMC start - universal plugin compatibility: underlying Folia ScheduledTask by task id\n"
+        "    final ConcurrentHashMap<Integer, Uni$FoliaBridge> uni$bridges = new ConcurrentHashMap<Integer, Uni$FoliaBridge>();\n"
+        "    // AstraMC end - universal plugin compatibility\n"
+        "    /**\n"
+        "     * The sync task that is currently running on the main thread.\n",
+    )
+    edit(
+        ps_dir,
+        "org/bukkit/craftbukkit/scheduler/CraftScheduler.java",
+        """        CraftTask task = this.runners.get(taskId);
+        if (task != null) {
+            task.cancel0();
+        }
+        task = new CraftTask(""",
+        """        CraftTask task = this.runners.get(taskId);
+        if (task != null) {
+            // AstraMC start - cancel underlying Folia task and clean bridge maps
+            this.uni$cancelFoliaTask(taskId, task);
+            // AstraMC end - cancel underlying Folia task
+        }
+        task = new CraftTask(""",
+    )
+    edit(
+        ps_dir,
+        "org/bukkit/craftbukkit/scheduler/CraftScheduler.java",
+        """        for (CraftTask runner : this.runners.values()) {
+            if (runner.getOwner().equals(plugin)) {
+                runner.cancel0();
+            }
+        }
+    }
+
+    @Override
+    public boolean isCurrentlyRunning(final int taskId) {""",
+        """        for (CraftTask runner : this.runners.values()) {
+            if (runner.getOwner().equals(plugin)) {
+                // AstraMC start - cancel underlying Folia task and clean bridge maps
+                this.uni$cancelFoliaTask(runner.getTaskId(), runner);
+                // AstraMC end - cancel underlying Folia task
+            }
+        }
+    }
+
+    @Override
+    public boolean isCurrentlyRunning(final int taskId) {""",
+    )
+    edit(
+        ps_dir,
+        "org/bukkit/craftbukkit/scheduler/CraftScheduler.java",
+        """    @Override
+    public List<BukkitWorker> getActiveWorkers() {
+        // Paper start
+        if (!isAsyncScheduler) {
+            //noinspection TailRecursion
+            return this.asyncScheduler.getActiveWorkers();
+        }
+        // Paper end
+        final ArrayList<BukkitWorker> workers = new ArrayList<BukkitWorker>();""",
+        """    @Override
+    public List<BukkitWorker> getActiveWorkers() {
+        final ArrayList<BukkitWorker> workers = new ArrayList<BukkitWorker>();
+        // AstraMC start - bridged async tasks live in this scheduler's runners map
+        if (!this.isAsyncScheduler) {
+            workers.addAll(this.asyncScheduler.getActiveWorkers());
+        }
+        // AstraMC end - bridged async tasks live in this scheduler's runners map""",
+    )
+
+    edit(
+        ps_dir,
+        "org/bukkit/craftbukkit/scheduler/CraftScheduler.java",
+        """            final io.papermc.paper.threadedregions.scheduler.ScheduledTask scheduled;
+            if (this.isAsyncScheduler || !task.isSync()) {
+                if (periodTicks > 0) {
+                    scheduled = org.bukkit.Bukkit.getAsyncScheduler().runAtFixedRate(plugin, run,
+                        Math.max(1L, delayTicks * 50L), Math.max(1L, periodTicks * 50L), java.util.concurrent.TimeUnit.MILLISECONDS);
+                } else if (delayTicks > 0) {
+                    scheduled = org.bukkit.Bukkit.getAsyncScheduler().runDelayed(plugin, run,
+                        delayTicks * 50L, java.util.concurrent.TimeUnit.MILLISECONDS);
+                } else {
+                    scheduled = org.bukkit.Bukkit.getAsyncScheduler().runNow(plugin, run);
+                }
+            } else {
+                if (periodTicks > 0) {
+                    scheduled = org.bukkit.Bukkit.getGlobalRegionScheduler().runAtFixedRate(plugin, run,
+                        Math.max(1L, delayTicks), periodTicks);
+                } else if (delayTicks > 0) {
+                    scheduled = org.bukkit.Bukkit.getGlobalRegionScheduler().runDelayed(plugin, run, delayTicks);
+                } else {
+                    scheduled = org.bukkit.Bukkit.getGlobalRegionScheduler().run(plugin, run);
+                }
+            }
+            bridge.scheduled = scheduled;""",
+        """            final io.papermc.paper.threadedregions.scheduler.ScheduledTask scheduled;
+            try {
+                if (this.isAsyncScheduler || !task.isSync()) {
+                    if (periodTicks > 0) {
+                        scheduled = org.bukkit.Bukkit.getAsyncScheduler().runAtFixedRate(plugin, run,
+                            Math.max(1L, delayTicks * 50L), Math.max(1L, periodTicks * 50L), java.util.concurrent.TimeUnit.MILLISECONDS);
+                    } else if (delayTicks > 0) {
+                        scheduled = org.bukkit.Bukkit.getAsyncScheduler().runDelayed(plugin, run,
+                            delayTicks * 50L, java.util.concurrent.TimeUnit.MILLISECONDS);
+                    } else {
+                        scheduled = org.bukkit.Bukkit.getAsyncScheduler().runNow(plugin, run);
+                    }
+                } else {
+                    if (periodTicks > 0) {
+                        scheduled = org.bukkit.Bukkit.getGlobalRegionScheduler().runAtFixedRate(plugin, run,
+                            Math.max(1L, delayTicks), periodTicks);
+                    } else if (delayTicks > 0) {
+                        scheduled = org.bukkit.Bukkit.getGlobalRegionScheduler().runDelayed(plugin, run, delayTicks);
+                    } else {
+                        scheduled = org.bukkit.Bukkit.getGlobalRegionScheduler().run(plugin, run);
+                    }
+                }
+            } catch (final RuntimeException ex) {
+                // AstraMC - scheduling can reject a task racing plugin disable; never leak map entries
+                this.runners.remove(task.getTaskId(), task);
+                this.uni$bridges.remove(task.getTaskId(), bridge);
+                throw ex;
+            }
+            bridge.scheduled = scheduled;""",
+    )
 
     # SparksFly inert shell
     sparksfly_shell = '''package io.papermc.paper;
@@ -302,11 +515,17 @@ public final class SparksFly {
 
 
 def apply_core_optimizations(mc_dir: Path, ps_dir: Path) -> None:
+    paper_api_dir = ps_dir.parents[3] / "paper-api/src/main/java"
     # 0. AstraConfig (unified core configuration) + Main.main() initialization hook
     copy_if_absent(
         SERVER_SRC / "io/papermc/astramc/AstraConfig.java",
         mc_dir / "io/papermc/astramc/AstraConfig.java",
         "AstraMC core configuration",
+    )
+    copy_if_absent(
+        SERVER_SRC / "io/papermc/astramc/AstraDynamicManager.java",
+        mc_dir / "io/papermc/astramc/AstraDynamicManager.java",
+        "AstraDynamicManager",
     )
     edit(
         mc_dir,
@@ -337,7 +556,7 @@ def apply_core_optimizations(mc_dir: Path, ps_dir: Path) -> None:
     }""",
     )
 
-    # 3. RailOptimization: minecart physics — reduced empty-cart slowdown (always-on)
+    # 3. RailOptimization: minecart physics — reduced empty-cart slowdown (opt-in, 0.0 = vanilla)
     edit(
         mc_dir,
         "net/minecraft/world/entity/vehicle/minecart/AbstractMinecart.java",
@@ -346,9 +565,10 @@ def apply_core_optimizations(mc_dir: Path, ps_dir: Path) -> None:
         Vec3 vec3 = speed.multiply(slowdownFactor, 0.0, slowdownFactor);""",
         """    protected Vec3 applyNaturalSlowdown(Vec3 speed) {
         double slowdownFactor = this.behavior.getSlowdownFactor();
-        // AstraMC start - RailOptimization-inspired physics tuning: reduced empty-cart slowdown (always-on)
-        if (!this.isVehicle()) {
-            slowdownFactor = Math.max(slowdownFactor, 0.997D);
+        // AstraMC start - RailOptimization-inspired physics tuning (opt-in; 0.0 = vanilla)
+        final double uniSlowdownFloor = io.papermc.astramc.AstraConfig.get().rails().emptySlowdownFloor();
+        if (!this.isVehicle() && uniSlowdownFloor > 0.0D) {
+            slowdownFactor = Math.max(slowdownFactor, uniSlowdownFloor);
         }
         // AstraMC end - RailOptimization-inspired physics tuning
         Vec3 vec3 = speed.multiply(slowdownFactor, 0.0, slowdownFactor);""",
@@ -712,6 +932,651 @@ def apply_core_optimizations(mc_dir: Path, ps_dir: Path) -> None:
         "        // up to 30x lower redstone-dust MSPT); set vanilla to restore stock behavior.\n"
         "        public RedstoneImplementation redstoneImplementation = RedstoneImplementation.ALTERNATE_CURRENT;\n"
         "        // AstraMC end - Alternate Current redstone engine by default",
+    )
+
+    # 14. Calculation-based thread sizing for all Folia/Moonrise/Netty/chat/async pools
+    edit(
+        mc_dir,
+        "io/papermc/paper/threadedregions/TickRegions.java",
+        """    private static int getTickThreads(final GlobalConfiguration.ThreadedRegions config) {
+        int tickThreads;
+        if (config.threads <= 0) {
+            tickThreads = OSNuma.getNativeInstance().getTotalCores() / 2;
+            if (tickThreads <= 4) {
+                tickThreads = 1;
+            } else {
+                tickThreads =  tickThreads / 4;
+            }
+        } else {
+            tickThreads = config.threads;
+        }
+
+        return tickThreads;
+    }""",
+        """    private static int getTickThreads(final GlobalConfiguration.ThreadedRegions config) {
+        // AstraMC start - calculation-based tick thread sizing
+        // Defaults to all logical processors (computed in AstraConfig);
+        // config/astramc.yml threading.tick-threads pins it explicitly.
+        return io.papermc.astramc.AstraConfig.get().threading().tickThreads(config.threads);
+        // AstraMC end - calculation-based tick thread sizing
+    }""",
+    )
+    edit(
+        ps_dir,
+        "ca/spottedleaf/moonrise/common/util/MoonriseCommon.java",
+        """        int workerThreads = configWorkerThreads;
+
+        if (workerThreads <= 0) {
+            workerThreads = defaultWorkerThreads;
+        }
+
+        final int ioThreads = Math.max(1, configIoThreads);""",
+        """        // AstraMC start - calculation-based Moonrise worker sizing
+        final io.papermc.astramc.AstraConfig.Threading astraThreading = io.papermc.astramc.AstraConfig.get().threading();
+        int workerThreads = astraThreading.workerThreads(configWorkerThreads);
+        final int ioThreads = Math.max(1, astraThreading.ioThreads(configIoThreads));
+        // AstraMC end - calculation-based Moonrise worker sizing""",
+    )
+    edit(
+        ps_dir,
+        "io/papermc/paper/threadedregions/scheduler/FoliaAsyncScheduler.java",
+        "    private final Executor executors = new ThreadPoolExecutor(Math.max(4, Runtime.getRuntime().availableProcessors() / 2), Integer.MAX_VALUE,",
+        "    // AstraMC start - calculation-based async scheduler sizing\n"
+        "    private final Executor executors = new ThreadPoolExecutor(io.papermc.astramc.AstraConfig.get().threading().asyncThreads(), Integer.MAX_VALUE,\n"
+        "    // AstraMC end - calculation-based async scheduler sizing",
+    )
+    edit(
+        ps_dir,
+        "org/spigotmc/SpigotConfig.java",
+        """    private static void nettyThreads() {
+        int count = SpigotConfig.getInt("settings.netty-threads", 4);
+        System.setProperty("io.netty.eventLoopThreads", Integer.toString(count));""",
+        """    private static void nettyThreads() {
+        // AstraMC start - calculation-based Netty event loop sizing
+        int count = io.papermc.astramc.AstraConfig.get().threading().nettyThreads();
+        System.setProperty("io.netty.eventLoopThreads", Integer.toString(count));
+        // AstraMC end - calculation-based Netty event loop sizing""",
+    )
+    edit(
+        ps_dir,
+        "io/papermc/paper/configuration/GlobalConfiguration.java",
+        """                int _chatExecutorMaxSize = (this.chatExecutorMaxSize <= 0) ? Integer.MAX_VALUE : this.chatExecutorMaxSize; // This is somewhat dumb, but, this is the default, do we cap this?;
+                int _chatExecutorCoreSize = Math.max(this.chatExecutorCoreSize, 0);""",
+        """                // AstraMC start - calculation-based chat executor sizing
+                final io.papermc.astramc.AstraConfig.Threading astraThreading = io.papermc.astramc.AstraConfig.get().threading();
+                int _chatExecutorCoreSize = astraThreading.chatCoreThreads(this.chatExecutorCoreSize);
+                int _chatExecutorMaxSize = astraThreading.chatMaxThreads(this.chatExecutorMaxSize, _chatExecutorCoreSize);
+                // AstraMC end - calculation-based chat executor sizing""",
+    )
+
+    # 15. ServerCore-style dynamic feedback: global tick hook + real region tick sampler
+    edit(
+        mc_dir,
+        "io/papermc/paper/threadedregions/RegionizedServer.java",
+        """        ++this.tickCount;
+        // expire invalid click command callbacks""",
+        """        ++this.tickCount;
+        io.papermc.astramc.AstraDynamicManager.tick(this.tickCount); // AstraMC - ServerCore-style dynamic ladder
+        // expire invalid click command callbacks""",
+    )
+    edit(
+        mc_dir,
+        "io/papermc/paper/threadedregions/TickRegionScheduler.java",
+        """            synchronized (this) {
+                this.currentTickData = null;
+                this.currentTickingThread = null;
+                this.tickTimes5s.addDataFrom(time);""",
+        """            synchronized (this) {
+                this.astraCurrentTickActive = false; // AstraMC - lazy in-progress tick data
+                this.currentTickingThread = null;
+                // AstraMC start - feed dynamic ladder with real region tick durations
+                io.papermc.astramc.AstraDynamicManager.recordTick(time.tickLength() + time.intermediateTaskExecutionTime());
+                // AstraMC end - feed dynamic ladder with real region tick durations
+                this.tickTimes5s.addDataFrom(time);""",
+    )
+
+    # 16. Deep Folia scheduler/region hot-path work: cached scheduler snapshots & COW player iteration
+    edit(
+        ps_dir,
+        "io/papermc/paper/threadedregions/EntityScheduler.java",
+        """    public static final class EntitySchedulerTickList {
+
+        private static final EntityScheduler[] ENTITY_SCHEDULER_ARRAY = new EntityScheduler[0];
+
+        private final ReferenceList<EntityScheduler> entitySchedulers = new ReferenceList<>(ENTITY_SCHEDULER_ARRAY);
+
+        public boolean add(final EntityScheduler scheduler) {
+            synchronized (this) {
+                return this.entitySchedulers.add(scheduler);
+            }
+        }
+
+        public void remove(final EntityScheduler scheduler) {
+            synchronized (this) {
+                this.entitySchedulers.remove(scheduler);
+            }
+        }
+
+        public EntityScheduler[] getAllSchedulers() {
+            EntityScheduler[] ret = new EntityScheduler[this.entitySchedulers.size()];
+            synchronized (this) {
+                if (ret.length != this.entitySchedulers.size()) {
+                    ret = new EntityScheduler[this.entitySchedulers.size()];
+                }
+                System.arraycopy(this.entitySchedulers.getRawDataUnchecked(), 0, ret, 0, this.entitySchedulers.size());
+                return ret;
+            }
+        }
+    }""",
+        """    public static final class EntitySchedulerTickList {
+
+        private static final EntityScheduler[] ENTITY_SCHEDULER_ARRAY = new EntityScheduler[0];
+
+        private final ReferenceList<EntityScheduler> entitySchedulers = new ReferenceList<>(ENTITY_SCHEDULER_ARRAY);
+        // AstraMC start - cache region scheduler snapshot across ticks (invalidated on add/remove)
+        private volatile EntityScheduler[] astraSnapshot = ENTITY_SCHEDULER_ARRAY;
+        private volatile boolean astraSnapshotDirty = true;
+        // AstraMC end - cache region scheduler snapshot across ticks
+
+        public boolean add(final EntityScheduler scheduler) {
+            synchronized (this) {
+                final boolean ret = this.entitySchedulers.add(scheduler);
+                this.astraSnapshotDirty = true;
+                return ret;
+            }
+        }
+
+        public void remove(final EntityScheduler scheduler) {
+            synchronized (this) {
+                this.entitySchedulers.remove(scheduler);
+                this.astraSnapshotDirty = true;
+            }
+        }
+
+        public EntityScheduler[] getAllSchedulers() {
+            // AstraMC start - allocation-free tick path when membership unchanged
+            if (!this.astraSnapshotDirty) {
+                return this.astraSnapshot;
+            }
+            synchronized (this) {
+                if (!this.astraSnapshotDirty) {
+                    return this.astraSnapshot;
+                }
+                final int size = this.entitySchedulers.size();
+                final EntityScheduler[] ret = size == 0 ? ENTITY_SCHEDULER_ARRAY : new EntityScheduler[size];
+                if (size != 0) {
+                    System.arraycopy(this.entitySchedulers.getRawDataUnchecked(), 0, ret, 0, size);
+                }
+                this.astraSnapshot = ret;
+                this.astraSnapshotDirty = false;
+                return ret;
+            }
+            // AstraMC end - allocation-free tick path when membership unchanged
+        }
+    }""",
+    )
+    edit(
+        mc_dir,
+        "net/minecraft/server/MinecraftServer.java",
+        """            // run all player packets
+            for (ServerPlayer player : new java.util.ArrayList<>(region.world.getCurrentWorldData().getLocalPlayers())) {
+                PacketProcessor packetProcessor = ((org.bukkit.craftbukkit.entity.CraftPlayer)player.getBukkitEntity()).packetProcessor;
+                while (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player) && packetProcessor.executeSinglePacket());
+            }""",
+        """            // run all player packets
+            // AstraMC start - COW snapshot iteration removes per-tick ArrayList copy
+            for (ServerPlayer player : region.world.getCurrentWorldData().getLocalPlayers()) {
+                PacketProcessor packetProcessor = ((org.bukkit.craftbukkit.entity.CraftPlayer)player.getBukkitEntity()).packetProcessor;
+                while (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(player) && packetProcessor.executeSinglePacket());
+            }
+            // AstraMC end - COW snapshot iteration removes per-tick ArrayList copy""",
+    )
+
+    # 18. Deep Folia runtime hot-path work: zero-alloc connection ticks, listener-version cache,
+    # lazy in-progress tick data, and reusable task metadata
+    edit(
+        mc_dir,
+        "io/papermc/paper/threadedregions/RegionizedServer.java",
+        """    private final CopyOnWriteArrayList<ServerLevel> worlds = new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<Connection> connections = new CopyOnWriteArrayList<>();""",
+        """    private final CopyOnWriteArrayList<ServerLevel> worlds = new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<Connection> connections = new CopyOnWriteArrayList<>();
+    // AstraMC start - reusable connection tick snapshot (global tick thread only)
+    private final ArrayList<Connection> astraConnectionTickScratch = new ArrayList<>();
+    // AstraMC end - reusable connection tick snapshot""",
+    )
+    edit(
+        mc_dir,
+        "io/papermc/paper/threadedregions/RegionizedServer.java",
+        """    private void tickConnections() {
+        final List<Connection> connections = new ArrayList<>(this.connections);
+        Collections.shuffle(connections); // shuffle to prevent people from "gaming" the server by re-logging
+        for (final Connection conn : connections) {""",
+        """    private void tickConnections() {
+        // AstraMC start - reuse snapshot buffer instead of allocating every global tick
+        if (this.connections.isEmpty()) {
+            return;
+        }
+        final List<Connection> connections = this.astraConnectionTickScratch;
+        connections.clear();
+        connections.addAll(this.connections);
+        Collections.shuffle(connections); // shuffle to prevent people from "gaming" the server by re-logging
+        for (int astraIndex = 0, astraSize = connections.size(); astraIndex < astraSize; astraIndex++) {
+            final Connection conn = connections.get(astraIndex);""",
+    )
+    edit(
+        mc_dir,
+        "io/papermc/paper/threadedregions/RegionizedWorldData.java",
+        """    // connections
+    public final List<Connection> connections = new ArrayList<>();""",
+        """    // connections
+    public final List<Connection> connections = new ArrayList<>();
+    // AstraMC start - reusable connection tick snapshot (owning region tick thread only)
+    private final ArrayList<Connection> astraConnectionTickScratch = new ArrayList<>();
+    // AstraMC end - reusable connection tick snapshot""",
+    )
+    edit(
+        mc_dir,
+        "io/papermc/paper/threadedregions/RegionizedWorldData.java",
+        """    public boolean hasPhysicsEvent = true; // Paper
+    public boolean hasEntityMoveEvent = false; // Paper""",
+        """    public boolean hasPhysicsEvent = true; // Paper
+    public boolean hasEntityMoveEvent = false; // Paper
+    // AstraMC start - HandlerList membership version cache for per-tick event-presence flags
+    private long astraListenerVersion = Long.MIN_VALUE;
+    private boolean astraHasInventoryMoveItemEvent = false;
+    // AstraMC end - HandlerList membership version cache""",
+    )
+    edit(
+        mc_dir,
+        "io/papermc/paper/threadedregions/RegionizedWorldData.java",
+        """    public void updateTickData() {
+        this.tickData = this.world.tickData;
+        this.hasPhysicsEvent = org.bukkit.event.block.BlockPhysicsEvent.getHandlerList().getRegisteredListeners().length > 0; // Paper - BlockPhysicsEvent
+        this.hasEntityMoveEvent = io.papermc.paper.event.entity.EntityMoveEvent.getHandlerList().getRegisteredListeners().length > 0; // Paper - Add EntityMoveEvent
+        this.skipHopperEvents = this.world.paperConfig().hopper.disableMoveEvent || org.bukkit.event.inventory.InventoryMoveItemEvent.getHandlerList().getRegisteredListeners().length == 0; // Paper - Perf: Optimize Hoppers
+        // always subtract from server init so that the tick starts at zero, allowing us to cast to int without much worry
+        this.lagCompensationTick = (System.nanoTime() - MinecraftServer.SERVER_INIT) / TickRegionScheduler.TIME_BETWEEN_TICKS;
+    }""",
+        """    public void updateTickData() {
+        this.tickData = this.world.tickData;
+        // AstraMC start - only re-read handler lists when listener membership changed
+        final long astraVersion = org.bukkit.event.HandlerList.getListenerVersion();
+        if (astraVersion != this.astraListenerVersion) {
+            this.astraListenerVersion = astraVersion;
+            this.hasPhysicsEvent = org.bukkit.event.block.BlockPhysicsEvent.getHandlerList().getRegisteredListeners().length > 0; // Paper - BlockPhysicsEvent
+            this.hasEntityMoveEvent = io.papermc.paper.event.entity.EntityMoveEvent.getHandlerList().getRegisteredListeners().length > 0; // Paper - Add EntityMoveEvent
+            this.astraHasInventoryMoveItemEvent = org.bukkit.event.inventory.InventoryMoveItemEvent.getHandlerList().getRegisteredListeners().length > 0;
+        }
+        this.skipHopperEvents = this.world.paperConfig().hopper.disableMoveEvent || !this.astraHasInventoryMoveItemEvent; // Paper - Perf: Optimize Hoppers
+        // AstraMC end - only re-read handler lists when listener membership changed
+        // always subtract from server init so that the tick starts at zero, allowing us to cast to int without much worry
+        this.lagCompensationTick = (System.nanoTime() - MinecraftServer.SERVER_INIT) / TickRegionScheduler.TIME_BETWEEN_TICKS;
+    }""",
+    )
+    edit(
+        mc_dir,
+        "io/papermc/paper/threadedregions/RegionizedWorldData.java",
+        """    public void tickConnections() {
+        final List<Connection> connections = new ArrayList<>(this.connections);
+        Collections.shuffle(connections);
+        for (final Connection conn : connections) {""",
+        """    public void tickConnections() {
+        // AstraMC start - reuse snapshot buffer instead of allocating every region tick
+        if (this.connections.isEmpty()) {
+            return;
+        }
+        final List<Connection> connections = this.astraConnectionTickScratch;
+        connections.clear();
+        connections.addAll(this.connections);
+        Collections.shuffle(connections);
+        for (int astraIndex = 0, astraSize = connections.size(); astraIndex < astraSize; astraIndex++) {
+            final Connection conn = connections.get(astraIndex);""",
+    )
+    edit(
+        paper_api_dir,
+        "org/bukkit/event/HandlerList.java",
+        """    private static final java.util.Set<String> EVENT_TYPES = java.util.concurrent.ConcurrentHashMap.newKeySet();""",
+        """    private static final java.util.Set<String> EVENT_TYPES = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    // AstraMC start - global listener membership version for cached event-presence checks
+    private static final java.util.concurrent.atomic.AtomicLong LISTENER_VERSION = new java.util.concurrent.atomic.AtomicLong();
+    public static long getListenerVersion() {
+        return LISTENER_VERSION.get();
+    }
+    private static void bumpListenerVersion() {
+        LISTENER_VERSION.incrementAndGet();
+    }
+    // AstraMC end - global listener membership version""",
+    )
+    edit(
+        paper_api_dir,
+        "org/bukkit/event/HandlerList.java",
+        """                synchronized (h) {
+                    for (List<RegisteredListener> list : h.handlerslots.values()) {
+                        list.clear();
+                    }
+                    h.handlers = null;
+                }
+            }
+        }
+    }""",
+        """                synchronized (h) {
+                    for (List<RegisteredListener> list : h.handlerslots.values()) {
+                        list.clear();
+                    }
+                    h.handlers = null;
+                }
+            }
+        }
+        bumpListenerVersion(); // AstraMC - cached event-presence flags refresh
+    }""",
+    )
+    edit(
+        paper_api_dir,
+        "org/bukkit/event/HandlerList.java",
+        """        handlers = null;
+        handlerslots.get(listener.getPriority()).add(listener);
+    }""",
+        """        handlers = null;
+        handlerslots.get(listener.getPriority()).add(listener);
+        bumpListenerVersion(); // AstraMC - cached event-presence flags refresh
+    }""",
+    )
+    edit(
+        paper_api_dir,
+        "org/bukkit/event/HandlerList.java",
+        """    public synchronized void unregister(@NotNull RegisteredListener listener) {
+        if (handlerslots.get(listener.getPriority()).remove(listener)) {
+            handlers = null;
+        }
+    }""",
+        """    public synchronized void unregister(@NotNull RegisteredListener listener) {
+        if (handlerslots.get(listener.getPriority()).remove(listener)) {
+            handlers = null;
+            bumpListenerVersion(); // AstraMC - cached event-presence flags refresh
+        }
+    }""",
+    )
+    edit(
+        paper_api_dir,
+        "org/bukkit/event/HandlerList.java",
+        """        if (changed) handlers = null;
+    }
+
+    /**
+     * Remove a specific listener from this handler
+     *
+     * @param listener listener to remove
+     */""",
+        """        if (changed) {
+            handlers = null;
+            bumpListenerVersion(); // AstraMC - cached event-presence flags refresh
+        }
+    }
+
+    /**
+     * Remove a specific listener from this handler
+     *
+     * @param listener listener to remove
+     */""",
+    )
+    edit(
+        paper_api_dir,
+        "org/bukkit/event/HandlerList.java",
+        """        if (changed) handlers = null;
+    }
+
+    /**
+     * Bake HashMap and ArrayLists to 2d array - does nothing if not necessary
+     */""",
+        """        if (changed) {
+            handlers = null;
+            bumpListenerVersion(); // AstraMC - cached event-presence flags refresh
+        }
+    }
+
+    /**
+     * Bake HashMap and ArrayLists to 2d array - does nothing if not necessary
+     */""",
+    )
+    edit(
+        mc_dir,
+        "io/papermc/paper/threadedregions/TickRegionScheduler.java",
+        """        protected TickTime currentTickData;""",
+        """        // AstraMC start - in-progress tick kept as primitives; TickTime allocated only for reports/finished ticks
+        protected boolean astraCurrentTickActive;
+        protected long astraCurrentPrevTickStart;
+        protected long astraCurrentScheduledStart;
+        protected long astraCurrentTickStart;
+        protected long astraCurrentTickStartCPU;
+        // AstraMC end - lazy in-progress tick data""",
+    )
+    edit(
+        mc_dir,
+        "io/papermc/paper/threadedregions/TickRegionScheduler.java",
+        """                this.currentTickData = new TickTime(
+                    lastTickStart, scheduledStart, tickStart, cpuStart,
+                    TimeUtil.DEADLINE_NOT_SET, TimeUtil.DEADLINE_NOT_SET,
+                    intermediateTaskTime, intermediateTaskTimeCPU,
+                    MEASURE_CPU_TIME
+                );
+                this.currentTickingThread = Thread.currentThread();""",
+        """                // AstraMC start - lazy in-progress TickTime allocation
+                this.astraCurrentTickActive = true;
+                this.astraCurrentPrevTickStart = lastTickStart;
+                this.astraCurrentScheduledStart = scheduledStart;
+                this.astraCurrentTickStart = tickStart;
+                this.astraCurrentTickStartCPU = cpuStart;
+                // AstraMC end - lazy in-progress TickTime allocation
+                this.currentTickingThread = Thread.currentThread();""",
+    )
+    edit(
+        mc_dir,
+        "io/papermc/paper/threadedregions/TickRegionScheduler.java",
+        """            synchronized (this) {
+                this.currentTickData = null;
+                this.currentTickingThread = null;""",
+        """            synchronized (this) {
+                this.astraCurrentTickActive = false; // AstraMC - lazy in-progress tick data
+                this.currentTickingThread = null;""",
+    )
+    edit(
+        mc_dir,
+        "io/papermc/paper/threadedregions/TickRegionScheduler.java",
+        """        private TickTime adjustCurrentTickData(final long tickEnd) {
+            final TickTime currentTickData = this.currentTickData;
+            if (currentTickData == null) {
+                return null;
+            }
+
+            final long cpuEnd = MEASURE_CPU_TIME ? THREAD_MX_BEAN.getThreadCpuTime(this.currentTickingThread.threadId()) : 0L;
+
+            return new TickTime(
+                currentTickData.previousTickStart(), currentTickData.scheduledTickStart(),
+                currentTickData.tickStart(), currentTickData.tickStartCPU(),
+                tickEnd, cpuEnd, 0L, 0L, // TODO
+                MEASURE_CPU_TIME
+            );
+        }""",
+        """        private TickTime adjustCurrentTickData(final long tickEnd) {
+            // AstraMC start - materialize in-progress TickTime only when a report is requested
+            if (!this.astraCurrentTickActive) {
+                return null;
+            }
+
+            final long cpuEnd = MEASURE_CPU_TIME ? THREAD_MX_BEAN.getThreadCpuTime(this.currentTickingThread.threadId()) : 0L;
+
+            return new TickTime(
+                this.astraCurrentPrevTickStart, this.astraCurrentScheduledStart,
+                this.astraCurrentTickStart, this.astraCurrentTickStartCPU,
+                tickEnd, cpuEnd, 0L, 0L, // TODO
+                MEASURE_CPU_TIME
+            );
+            // AstraMC end - materialize in-progress TickTime only when a report is requested
+        }""",
+    )
+
+    # 18b. More hot-path work: empty-region/connection fast paths, no-listener tick event skip,
+    # and on-demand time packet allocation
+    edit(
+        mc_dir,
+        "net/minecraft/server/MinecraftServer.java",
+        """        this.server.spark.tickStart(); // Paper - spark
+        new com.destroystokyo.paper.event.server.ServerTickStartEvent((int)region.getCurrentTick()).callEvent(); // Paper - Server Tick Events // Folia - region threading""",
+        """        this.server.spark.tickStart(); // Paper - spark
+        // AstraMC start - skip per-region tick event allocation when nobody is listening
+        if (com.destroystokyo.paper.event.server.ServerTickStartEvent.getHandlerList().getRegisteredListeners().length != 0) {
+            new com.destroystokyo.paper.event.server.ServerTickStartEvent((int)region.getCurrentTick()).callEvent(); // Paper - Server Tick Events // Folia - region threading
+        }
+        // AstraMC end - skip per-region tick event allocation when nobody is listening""",
+    )
+    edit(
+        mc_dir,
+        "net/minecraft/server/MinecraftServer.java",
+        """        long endTime = System.nanoTime();
+        long remaining = scheduledEnd - endTime; // Folia - region ticking
+        new com.destroystokyo.paper.event.server.ServerTickEndEvent((int)io.papermc.paper.threadedregions.RegionizedServer.getCurrentTick(), ((double)(endTime - startTime) / 1000000D), remaining).callEvent(); // Folia - region ticking
+        // Paper end - Server Tick Events""",
+        """        long endTime = System.nanoTime();
+        long remaining = scheduledEnd - endTime; // Folia - region ticking
+        // AstraMC start - skip per-region tick event allocation when nobody is listening
+        if (com.destroystokyo.paper.event.server.ServerTickEndEvent.getHandlerList().getRegisteredListeners().length != 0) {
+            new com.destroystokyo.paper.event.server.ServerTickEndEvent((int)io.papermc.paper.threadedregions.RegionizedServer.getCurrentTick(), ((double)(endTime - startTime) / 1000000D), remaining).callEvent(); // Folia - region ticking
+        }
+        // AstraMC end - skip per-region tick event allocation when nobody is listening
+        // Paper end - Server Tick Events""",
+    )
+    edit(
+        mc_dir,
+        "net/minecraft/server/MinecraftServer.java",
+        """            final boolean doDaylight = level.getGameRules().get(GameRules.ADVANCE_TIME);
+            final long dayTime = level.getDayTime();
+            long worldTime = level.getGameTime();
+            final ClientboundSetTimePacket worldPacket = new ClientboundSetTimePacket(worldTime, dayTime, doDaylight);
+            for (Player entityhuman : level.getLocalPlayers()) { // Folia - region threading
+                if (!(entityhuman instanceof ServerPlayer) || (io.papermc.paper.threadedregions.RegionizedServer.getCurrentTick() + entityhuman.getId()) % 20 != 0) { // Folia - region threading
+                    continue;
+                }
+                ServerPlayer entityplayer = (ServerPlayer) entityhuman;
+                long playerTime = entityplayer.getPlayerTime();
+                boolean relativeTime = entityplayer.relativeTime;
+                ClientboundSetTimePacket packet = ((relativeTime || !doDaylight) && playerTime == dayTime) ? worldPacket :
+                    new ClientboundSetTimePacket(worldTime, playerTime, relativeTime && doDaylight);""",
+        """            final boolean doDaylight = level.getGameRules().get(GameRules.ADVANCE_TIME);
+            final long dayTime = level.getDayTime();
+            long worldTime = level.getGameTime();
+            // AstraMC start - build time packets only for players actually receiving them
+            for (Player entityhuman : level.getLocalPlayers()) { // Folia - region threading
+                if (!(entityhuman instanceof ServerPlayer) || (io.papermc.paper.threadedregions.RegionizedServer.getCurrentTick() + entityhuman.getId()) % 20 != 0) { // Folia - region threading
+                    continue;
+                }
+                ServerPlayer entityplayer = (ServerPlayer) entityhuman;
+                long playerTime = entityplayer.getPlayerTime();
+                boolean relativeTime = entityplayer.relativeTime;
+                ClientboundSetTimePacket packet = ((relativeTime || !doDaylight) && playerTime == dayTime) ? new ClientboundSetTimePacket(worldTime, dayTime, doDaylight) :
+                    new ClientboundSetTimePacket(worldTime, playerTime, relativeTime && doDaylight);""",
+    )
+
+    # 17. Universal plugin compatibility: legacy synchronous teleport bridge
+    edit(
+        ps_dir,
+        "org/bukkit/craftbukkit/entity/CraftEntity.java",
+        """    protected boolean teleport0(Location location, TeleportCause cause, TeleportFlag... flags) {
+        // Folia start - region threading
+        if (true) {
+            throw new UnsupportedOperationException("Must use teleportAsync while in region threading");
+        }
+        // Folia end - region threading
+        Entity entity = this.getHandle();
+        if (!entity.isAlive() || !entity.valid) {
+            return false;
+        }
+
+        final Set<net.minecraft.world.entity.Relative> relativeFlags = EnumSet.noneOf(net.minecraft.world.entity.Relative.class);
+        for (final TeleportFlag flag : flags) {
+            if (flag instanceof TeleportFlag.Relative relativeFlag) {
+                relativeFlags.add(deltaRelativeToNMS(relativeFlag));
+            }
+        }
+
+        return this.entity.teleport(new TeleportTransition(
+            ((CraftWorld) location.getWorld()).getHandle(),
+            CraftLocation.toVec3(location),
+            Vec3.ZERO,
+            location.getYaw(),
+            location.getPitch(),
+            relativeFlags,
+            TeleportTransition.DO_NOTHING,
+            cause
+        )) != null;
+    }""",
+        """    protected boolean teleport0(Location location, TeleportCause cause, TeleportFlag... flags) {
+        // AstraMC start - universal plugin compatibility: legacy synchronous teleport
+        // is routed through Folia's region-aware async teleport. On the owning region
+        // the region-local path completes synchronously; off-region the request is
+        // scheduled on the entity's scheduler instead of throwing.
+        Entity entity = this.getHandle();
+        if (!entity.isAlive() || !entity.valid) {
+            return false;
+        }
+
+        if (!org.bukkit.Bukkit.isOwnedByCurrentRegion(this)) {
+            try {
+                this.teleportAsync(location, cause, flags);
+                return true;
+            } catch (final RuntimeException ex) {
+                return false;
+            }
+        }
+
+        final Set<net.minecraft.world.entity.Relative> relativeFlags = EnumSet.noneOf(net.minecraft.world.entity.Relative.class);
+        for (final TeleportFlag flag : flags) {
+            if (flag instanceof TeleportFlag.Relative relativeFlag) {
+                relativeFlags.add(deltaRelativeToNMS(relativeFlag));
+            }
+        }
+
+        final TeleportTransition transition = new TeleportTransition(
+            ((CraftWorld) location.getWorld()).getHandle(),
+            CraftLocation.toVec3(location),
+            Vec3.ZERO,
+            location.getYaw(),
+            location.getPitch(),
+            relativeFlags,
+            TeleportTransition.DO_NOTHING,
+            cause
+        );
+        return entity.teleportAsync(
+            transition,
+            Entity.TELEPORT_FLAG_LOAD_CHUNK | Entity.TELEPORT_FLAG_TELEPORT_PASSENGERS,
+            null
+        );
+        // AstraMC end - universal plugin compatibility
+    }""",
+    )
+    edit(
+        ps_dir,
+        "org/bukkit/craftbukkit/entity/CraftPlayer.java",
+        """    protected boolean teleport0(Location location, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause cause, io.papermc.paper.entity.TeleportFlag... flags) {
+        // Folia start - region threading
+        if (true) {
+            throw new UnsupportedOperationException("Must use teleportAsync while in region threading");
+        }
+        // Folia end - region threading
+        if (this.getHandle().connection == null) {""",
+        """    protected boolean teleport0(Location location, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause cause, io.papermc.paper.entity.TeleportFlag... flags) {
+        // AstraMC start - universal plugin compatibility: legacy sync player teleport off owning region
+        if (!org.bukkit.Bukkit.isOwnedByCurrentRegion(this)) {
+            try {
+                this.teleportAsync(location, cause, flags);
+                return true;
+            } catch (final RuntimeException ex) {
+                return false;
+            }
+        }
+        // AstraMC end - universal plugin compatibility
+        if (this.getHandle().connection == null) {""",
     )
 
 
