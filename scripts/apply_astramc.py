@@ -341,7 +341,7 @@ def apply_compat(ps_dir: Path, folia_server_dir: Path) -> None:
     @Override
     public boolean isCurrentlyRunning(final int taskId) {""",
         """        for (CraftTask runner : this.runners.values()) {
-            if (runner.getOwner().equals(plugin)) {
+            if (plugin.equals(runner.getOwner())) {
                 // AstraMC start - cancel underlying Folia task and clean bridge maps
                 this.uni$cancelFoliaTask(runner.getTaskId(), runner);
                 // AstraMC end - cancel underlying Folia task
@@ -352,6 +352,33 @@ def apply_compat(ps_dir: Path, folia_server_dir: Path) -> None:
     @Override
     public boolean isCurrentlyRunning(final int taskId) {""",
     )
+    edit(
+        ps_dir,
+        "org/bukkit/craftbukkit/scheduler/CraftScheduler.java",
+        """                            if (task.getOwner().equals(plugin)) {
+                                task.cancel0();
+                                tasks.remove();
+                                if (task.isSync()) {
+                                    CraftScheduler.this.runners.remove(task.getTaskId());
+                                }
+                            }""",
+        """                            if (plugin.equals(task.getOwner())) { // AstraMC - null-safe owner check
+                                task.cancel0();
+                                tasks.remove();
+                                if (task.isSync()) {
+                                    CraftScheduler.this.runners.remove(task.getTaskId());
+                                }
+                            }""",
+    )
+    edit(
+        ps_dir,
+        "org/bukkit/craftbukkit/scheduler/CraftScheduler.java",
+        """            if (taskPending.getTaskId() != -1 && taskPending.getOwner().equals(plugin)) {
+""",
+        """            if (taskPending.getTaskId() != -1 && plugin.equals(taskPending.getOwner())) { // AstraMC - null-safe owner check
+""",
+    )
+
     edit(
         ps_dir,
         "org/bukkit/craftbukkit/scheduler/CraftScheduler.java",

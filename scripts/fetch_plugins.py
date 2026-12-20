@@ -8,14 +8,16 @@ Targets MC 1.21.x server-side plugins of every flavor:
   - Chunky      (Paper, Folia-supported, region-threaded)
   - EssentialsX (pure Spigot/Bukkit legacy, NOT folia-marked historically)
   - Vault       (pure Bukkit legacy API provider)
-Output: /home/z/my-project/plugins-corpus/
+
+Output: <out> (default: <repo>/plugins-corpus, or $OUT if set).
+Usage:  scripts/fetch_plugins.py [--out DIR]
 """
+import argparse
 import json
 import os
 import sys
 import urllib.request
 
-OUT = "/home/z/my-project/plugins-corpus"
 UA = {"User-Agent": "AstraMC-compat-corpus/1.0 (build testing)"}
 MODRINTH = "https://api.modrinth.com/v2"
 
@@ -37,10 +39,15 @@ def download(url, dst):
     return os.path.getsize(dst)
 
 
-def modrinth_latest(slug, loaders):
-    """Return (url, filename, version_number, game_versions) for best matching build."""
+def modrinth_pick(slug, loaders, pin=None):
+    """Return (url, filename, version_number, game_versions) for matching build.
+
+    ``pin`` selects an exact Modrinth version number; otherwise newest wins.
+    """
     versions = get_json(f"{MODRINTH}/project/{slug}/version")
     for v in versions:  # newest first
+        if pin is not None and v.get("version_number") != pin:
+            continue
         gl = set(v.get("game_versions") or [])
         # accept any 1.21.x (api-version compat carries older listings forward)
         if not any(g.startswith("1.21") for g in gl):
@@ -55,23 +62,32 @@ def modrinth_latest(slug, loaders):
 
 
 def main():
-    os.makedirs(OUT, exist_ok=True)
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--out", default=os.environ.get("OUT",
+                                                    os.path.join(root, "plugins-corpus")))
+    args = ap.parse_args()
+    out = args.out
+    os.makedirs(out, exist_ok=True)
     results = []
 
     plan = [
-        ("WorldEdit", "worldedit", ["paper", "bukkit", "folia"]),
-        ("LuckPerms", "luckperms", ["bukkit", "paper", "folia"]),
-        ("Chunky", "chunky", ["paper", "bukkit", "folia", "spigot"]),
-        ("EssentialsX", "essentialsx", ["paper", "bukkit", "spigot", "folia"]),
+        # WorldEdit 7.4.3+ ships class-file version 69 (Java 25); 7.4.2 is the
+        # newest 1.21.11 build that runs on the JDK 21 server runtime.
+        ("WorldEdit", "worldedit", ["paper", "bukkit", "folia"], "7.4.2"),
+        ("LuckPerms", "luckperms", ["bukkit", "paper", "folia"], None),
+        ("Chunky", "chunky", ["paper", "bukkit", "folia", "spigot"], None),
+        ("EssentialsX", "essentialsx", ["paper", "bukkit", "spigot", "folia"], None),
     ]
-    for name, slug, loaders in plan:
+    for name, slug, loaders, pin in plan:
         try:
-            hit = modrinth_latest(slug, loaders)
+            hit = modrinth_pick(slug, loaders, pin)
             if not hit:
                 results.append((name, "NO-MATCH", 0, ""))
                 continue
             url, fname, ver, gvs = hit
-            dst = os.path.join(OUT, fname)
+            dst = os.path.join(out, fname)
             if os.path.exists(dst) and os.path.getsize(dst) > 10000:
                 results.append((name, f"CACHED {ver}", os.path.getsize(dst), fname))
                 continue
@@ -84,7 +100,7 @@ def main():
     vault_urls = [
         "https://github.com/MilkBowl/Vault/releases/download/1.7.3/Vault.jar",
     ]
-    vdst = os.path.join(OUT, "Vault.jar")
+    vdst = os.path.join(out, "Vault.jar")
     if not (os.path.exists(vdst) and os.path.getsize(vdst) > 10000):
         for u in vault_urls:
             try:
@@ -99,7 +115,7 @@ def main():
     for name, status, size, fname in results:
         print(f"{name:14s} {status:40s} {size:>10,d} B  {fname}")
     ok = sum(1 for r in results if "OK" in r[1] or "CACHED" in r[1])
-    print(f"\n{ok}/{len(results)} plugins ready in {OUT}")
+    print(f"\n{ok}/{len(results)} plugins ready in {out}")
     return 0 if ok == len(results) else 1
 
 

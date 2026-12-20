@@ -11,3 +11,4 @@ run/
 __pycache__/
 *.pyc
 server-fork/
+node_modules/

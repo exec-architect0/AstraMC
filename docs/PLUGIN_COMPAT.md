@@ -1,77 +1,121 @@
-# UniversalPaper — Plugin Compatibility Layer (M4)
+# AstraMC — Universal Plugin Compatibility
 
-Status: **functional** — dual-mode fork, config-gated (`config/unipaper.yml` → `compat.mode`).
+Status: **always-on in the fork** — no `compat.mode`, no `unipaper.yml`, no
+restart switches. Paper, Spigot, Bukkit and Folia plugins all load from one
+`plugins/` folder on a region-threaded server.
 
-## How it works
+## What was changed
 
-### Mode switch (`compat.mode`)
+### 1. Plugin gate removal (3 load sites)
 
-| Mode | Behavior |
+The three upstream Folia refusal checks are replaced by no-op comments in
+`scripts/apply_astramc.py`:
+
+- `PaperPluginProviderFactory` (paper-plugin.yml loader)
+- `SpigotPluginProviderFactory` (Spigot plugin loader)
+- `CraftMagicNumbers` (`-plugin.yml` description check)
+
+Plugins are no longer rejected for missing `folia-supported: true`.
+
+### 2. Bukkit scheduler bridge (`CraftScheduler`)
+
+Legacy scheduler calls are translated onto Folia's region-aware schedulers:
+
+| Bukkit request | Folia target |
 |---|---|
-| `folia` (default) | Strict Folia: plugins must declare `folia-supported: true`; regionized multi-thread tick. |
-| `compat` | Single serial tick thread (`TickRegions.getTickThreads` → 1); legacy plugins allowed; Bukkit scheduler bridged. |
+| sync `runTask` / zero-delay | `GlobalRegionScheduler.run` |
+| sync delayed | `GlobalRegionScheduler.runDelayed` (delay ≥ 1 tick) |
+| sync repeating | `GlobalRegionScheduler.runAtFixedRate` (initial delay ≥ 1 tick) |
+| async now / delayed / repeating | `AsyncScheduler.runNow` / `runDelayed` / `runAtFixedRate` (ticks converted to ms at 50 ms) |
 
-Enforcement gates (3 sites) are patched at the fork level
-(`patches/unipaper/0008-UniversalPaper-compat-plugin-gate.patch`):
-`CraftMagicNumbers`, `PaperPluginProviderFactory`, `SpigotPluginProviderFactory` — all check
-`!UniPaperConfig.get().compat().allowLegacyPlugins()`.
+Hardening details:
 
-### Scheduler bridge (`0009-UniversalPaper-compat-scheduler-bridge.patch`)
+- Every bridged `CraftTask` keeps its underlying Folia `ScheduledTask` in
+  `CraftScheduler.uni$bridges` keyed by task id.
+- `cancelTask(int)` and `cancelTasks(Plugin)` cancel the Folia task as well as
+  the CraftTask and clean both maps.
+- `handle()` wraps scheduler submission in `try/catch` so a rejected task
+  (e.g. racing a plugin disable) cannot leak `runners`/`uni$bridges` entries.
+- `uni$runOrSkip` sets/clears `currentTask` around synchronous bridged runs and
+  removes one-shot/cancelled entries in `finally`; a repeating task that
+  cancels itself also cancels its Folia `ScheduledTask`.
+- `getActiveWorkers()` merges the underlying async scheduler's workers instead
+  of returning early for the sync scheduler.
+- Tasks scheduled with no owning plugin use an internal synthetic owner handle
+  rather than throwing.
 
-`CraftScheduler.handle()` in compat mode routes through `uni$compatHandle`:
+### 3. Legacy synchronous teleport bridge
 
-| Bukkit request | Folia target | Notes |
-|---|---|---|
-| `runTask` / `scheduleSyncDelayedTask` (delay 0) | `GlobalRegionScheduler.execute` | Runs on the global region; in compat mode the global region is the serial tick thread → Paper-like semantics. |
-| sync delayed (delay > 0) | `GlobalRegionScheduler.runDelayed` | delay ticks, min 1. |
-| sync repeating | `GlobalRegionScheduler.runAtFixedRate` | initial delay clamped to ≥1 tick. |
-| async (all forms) | Folia `AsyncScheduler` | tick → 50 ms conversion (`TimeUnit.MILLISECONDS`). |
+Stock Folia throws on `player.teleport(...)` / entity `teleport0` when called
+off the owning region. AstraMC routes off-region calls through
+`teleportAsync(location, cause, flags)` and returns `true` when the request was
+accepted (or `false` if the entity is dead/invalid or scheduling rejects it);
+on-region calls keep the region-local teleport path.
 
-**Cancellation (improved over the first implementation):** every bridged task is registered in
-`CraftScheduler.uni$compatTasks` (`ConcurrentHashMap<Integer, ScheduledTask>`):
+## Verified runtime evidence
 
-- `cancelTask(int)` — cancels the mapped `ScheduledTask`.
-- `cancelTasks(Plugin)` — cancels all mapped tasks owned by the plugin.
-- `BukkitTask.cancel()` — the repeating task's run wrapper observes `CraftTask.period < NO_REPEATING`
-  and self-cancels the `ScheduledTask`.
-- One-shot tasks remove themselves from the map on completion.
+- Synthetic legacy plugin probe (`AstraTest.jar`, compiled against the Folia
+  API plus library jars like a normal plugin) booted on the built AstraMC jar:
+  synchronous, asynchronous, repeating and cancelled scheduler tasks all ran on
+  the expected paths; no `SHOULD-NOT-RUN` markers were emitted. The same probe
+  exercised the dynamic manager: under synthetic 55 ms load the shed ladder
+  descended block-entity budget → 64, tracking interval → 4 and view distance →
+  5 (simulation knob skipped as disabled, fixed tracking range untouched), then
+  restored in reverse.
+- Real-plugin corpus on the built paperclip jar (JDK 21, flat world, 5 protocol
+  bots): **WorldEdit 7.4.2, LuckPerms 5.5.95, Chunky 1.4.40, EssentialsX
+  2.22.0 and Vault 1.7.3 all loaded and enabled**, all 5 bots joined, the
+  server logged no errors/exceptions, and shutdown was clean. This run also
+  caught a real bridge bug — Vault's `onDisable` calls
+  `BukkitScheduler.cancelTasks(plugin)`, whose stock loop dereferences
+  `task.getOwner()` on the internal null-owner cancellation sentinel; the
+  bridge now compares with `plugin.equals(owner)` and the rerun is clean.
+  WorldEdit is pinned to 7.4.2 because 7.4.3+ ships class-file version 69
+  (Java 25) and the server/CI runtime is JDK 21.
+- Built-in CI smoke gate (`.github/workflows/build.yml`) boots the paperclip
+  jar on a fresh flat world and requires `Done (`, `AstraMC: config loaded`
+  and no `ClassCastException`.
+- Repo verification runners (need a built jar; plugin corpus needs downloaded
+  jars):
+  - `scripts/smoke_boot.sh <jar> <rundir>` — boot + config line + no
+    `ClassCastException`.
+  - `scripts/verify_ports.sh [jar]` — boot, join protocol bots, scan for
+    `failed to tick` / `ClassCastException` / unexpected error lines.
+  - `scripts/fetch_plugins.py --out plugins-corpus` — downloads
+    WorldEdit 7.4.2 (newest JDK 21-compatible build), LuckPerms, Chunky,
+    EssentialsX and Vault into a directory.
+  - `scripts/corpus_test.sh <jar> <rundir> <plugins-dir>` — boots with all
+    jars copied into `plugins/`, joins bots, and reports plugin-load and error
+    lines.
 
-### Verified evidence (test fixture `scripts/testplugin/UniPaperCompatTest`)
+## Guarantees & documented gaps
 
-Legacy plugin (no `folia-supported`):
+**Guaranteed**
 
-- `compat.mode=folia` → refused: `"Could not load plugin 'UniPaperCompatTest v1.0.0' as it is not marked as supporting Folia!"` — Folia behavior preserved.
-- `compat.mode=compat` → plugin ENABLED + `getScheduler().runTask` executed on
-  `"Folia Region Scheduler Thread #0"` + clean `Done`.
+- No plugin is rejected for missing `folia-supported`.
+- Scheduler tasks are executed by the global-region scheduler (sync) or the
+  async scheduler (async), and cancellation reaches the underlying Folia task.
+- Off-region legacy synchronous teleports no longer throw
+  `UnsupportedOperationException`.
 
-Both boots generated all worlds and shut down cleanly (`RegionShutdownThread` full save).
+**Documented gaps / semantics to know**
 
-## Guarantees & known gaps
+- Legacy sync scheduler tasks run on the **global region thread**, not on the
+  calling plugin's entity/region (there is no single main thread under Folia).
+  Code that assumes world/entity access from a global-region task should use
+  the entity/region schedulers, as on Folia.
+- `isQueued(taskId)` and `isCurrentlyRunning(taskId)` still inspect the legacy
+  internal queue/task state; bridged Folia execution is not surfaced there.
+- `getPendingTasks()` does not synthesize bridged Folia tasks; `runners` holds
+  the CraftTask records while they are live.
+- Paper's own APIs and plugins keep Paper/Folia semantics inherited from the
+  fork; this bridge only fills legacy Bukkit scheduler/teleport calls.
 
-**Guaranteed (single serial tick thread in compat mode):**
+## Notes on earlier evidence
 
-- Bukkit API "main thread" semantics: sync scheduler tasks, events, and world access see a
-  single-threaded tick loop, matching Paper.
-- Plugin enable/disable ordering, event registration, and command registration behave like Paper
-  (Bukkit/CraftBukkit code paths are Folia-patched but not region-split in ways visible to a
-  single-thread tick).
-
-**Documented gaps (checked against CraftScheduler code):**
-
-- `isQueued(taskId)` / `isCurrentlyRunning(taskId)` do not see bridged tasks (they inspect the
-  internal vanilla queue only). Legacy plugins relying on these for *control flow* (rare; typical
-  usage is cancel-then-check) will observe `false` for bridged tasks.
-- `getPendingTasks()` does not include bridged tasks.
-- Async `CraftAsyncTask` worker introspection (`getActiveWorkers`) reports Paper's internal async
-  scheduler, not Folia's `AsyncScheduler` workers.
-- Tasks scheduled *before* `compat` config is read are impossible (config loads first in
-  `Main.main` before any plugin code runs).
-
-**Recommendation for maximum fidelity:** run heavy legacy plugins in `compat` mode; Folia-native
-plugins keep working in both modes.
-
-## Corpus
-
-The compatibility fixture lives at `scripts/testplugin/` (source + prebuilt jar) and is the
-regression gate for the bridge: it must be REFUSED in `folia` mode and ENABLED + execute a
-scheduler task in `compat` mode on every release build.
+Earlier versions of this document referenced real-plugin corpus logs and
+screenshots which are not tracked in this repository. Those were removed
+rather than presented as reproducible. The corpus result above was re-run
+with the in-repo scripts (`scripts/fetch_plugins.py` + `scripts/corpus_test.sh`,
+5 protocol bots via `scripts/bench/bot.js`) against the current built jar; the
+scripts reproduce the check on demand.

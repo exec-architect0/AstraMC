@@ -1,88 +1,159 @@
 # AstraMC 1.21.11
 
-**AstraMC** is a region-threaded Minecraft server — a GPLv3 fork of Folia for
-Minecraft 1.21.11 that combines Folia's regional multithreading with a
-curated, natively-implemented optimization stack, and universal plugin
-compatibility out of the box.
+**AstraMC** is a region-threaded Minecraft server — a GPLv3 fork of
+[Folia](https://github.com/PaperMC/Folia) for Minecraft 1.21.11 that keeps
+regional multithreading as the architecture (no modes, no single-thread
+fallback switch), uses all logical cores by calculation, adapts load-dependent
+values over the server's lifetime, and loads Paper/Spigot/Bukkit/Folia plugins
+from one `plugins/` folder.
 
-## What makes it different
+## Architecture
 
-- **Regional multithreading is the architecture.** There are no modes and no
-  switches: worlds are divided into independently ticking regions, each with
-  its own thread. `foila is not a mode. it is what the project is. astra.`
-- **Paper/Spigot/Bukkit/Folia plugins coexist in one plugins folder.** The
-  `folia-supported` gate is removed: legacy plugins load unconditionally, and
-  the Bukkit scheduler is bridged onto the region schedulers (sync tasks run
-  on the global region scheduler, async tasks on the async scheduler,
-  repeating-task cancellation included). Verified with a 4-flavor corpus:
-  legacy Bukkit, Folia-native, paper-plugin.yml, and event-listener plugins
-  all load, tick and receive events simultaneously under region threading.
-- **GC-friendliness is a code property, not a flag set.** AstraMC ships no
-  collector profiles and no JVM flag recommendations — the runner picks any
-  GC. The code keeps allocation work low instead: the added hot paths bind
-  their lambdas once at schedule time, run zero per-tick allocations, and the
-  bundled optimizations reduce the *volume* of work that generates garbage
-  (fewer entities via orb merging, fewer portal scans, fewer packet writes).
-- **Spark is not bundled.** Spark is a profiler, not an optimizer. Nothing in
-  the AstraMC jar reports to, embeds, or depends on spark/lucko artifacts.
+### 1. Regional multithreading is not optional
 
-## Bundled optimizations (native always-on implementations)
+Worlds are split into independently ticking regions (Folia's regioniser,
+Moonrise chunk system). AstraMC removes Folia's conservative default thread
+cap: `TickRegions.getTickThreads` now takes its value from
+`AstraConfig.Threading`, which defaults to **all logical processors** instead
+of Folia's `cores/2` collapsed to `1` on small hosts or `/4` on larger ones.
+The same calculation-based sizing covers Moonrise chunk workers/I/O, the Folia
+async scheduler, Netty event loop and the chat executor:
 
-| Feature | Origin (license) | Mechanism |
+| Pool | Automatic value | Config key (`config/astramc.yml`) |
 |---|---|---|
-| Moonrise chunk-system completion | upstream (Paper/Folia) | Full moonrise semantics restored where prior partial patch application left gaps (view-distance holder init, chunk-tick iteration, tracker paths) |
-| Universal plugin compat | original work | scheduler bridge + open plugin gates (see above) |
+| Tick region threads | `cores` | `threading.tick-threads` |
+| Moonrise chunk workers | `max(1, cores - 1)` | `threading.worker-threads` |
+| Moonrise I/O threads | `max(2, cores / 2)` | `threading.io-threads` |
+| Folia async scheduler | `max(4, cores)` | `threading.async-threads` |
+| Netty event loop | `max(4, cores)` | `threading.netty-threads` |
+| Chat executor | core `max(2, cores / 4)`, max `max(core, cores)` | `threading.chat-core-threads` / `threading.chat-max-threads` |
 
-Plus everything Folia/Paper already carry: Moonrise chunk system and
-entity tracker rewrites, chunk-tick iteration, AsyncScheduler, regional
-threading, async pathfinding hooks, and the Paper optimization suite.
+Precedence: explicit `astramc.yml` value wins; otherwise tick, worker, I/O and
+chat honour a legacy Folia/Paper setting when set (e.g.
+`threaded-regions.threads`), and fall back to the calculation. Async and Netty
+use their AstraMC key or the calculation (the legacy `spigot.yml`
+`netty-threads` key is replaced). `-1` means automatic. All counts are
+pin-able from `config/astramc.yml`; nothing is a fixed compile-time constant.
 
-## Build
+### 2. Closed-loop dynamic tuning (ServerCore-style)
 
+`AstraDynamicManager` (called from the global tick thread) tunes five
+load-dependent values over the server's lifetime:
+
+1. `block-entity-budget` (per-region tick budget, default ramp `64..1024`, step 64, 300 ticks)
+2. `simulation-distance` (`4..10`, step 1, 300 ticks)
+3. `tracking-update-interval` (`1..4`, step 1, 600 ticks; higher = cheaper)
+4. `tracking-range-multiplier` (`0.5..1.0`, step 0.1, 600 ticks)
+5. `view-distance` (`5..10`, step 1, 3000 ticks)
+
+**Feedback source.** Every region tick is sampled at the scheduler's
+`addTickTime` boundary with `TickTime.tickLength() +
+intermediateTaskExecutionTime()` (`AstraDynamicManager.recordTick`). Legacy
+`MinecraftServer.tickTimes*` fields have no region-thread writer on Folia, so
+the manager aggregates these per-region samples itself rather than reading the
+legacy smoothed tick time. Every `dynamic.check-interval-ticks` the manager
+computes mean MSPT and counts over-threshold ticks:
+
+- **Shed** when mean MSPT > `target-mspt + hysteresis-ms`, or when at least
+  1/16 of sampled ticks exceeded the threshold (so one lagging region is not
+  hidden by its idle neighbours).
+- **Restore** when mean MSPT < `max(2.0, target-mspt - hysteresis-ms)`.
+- Ordered ladder: shed `block-entity-budget` → `simulation-distance` →
+  `tracking-update-interval` → `tracking-range-multiplier` → `view-distance`;
+  restore in reverse. A harsher rung engages only once every earlier rung is
+  saturated at its harshest value, and a milder rung restores only after every
+  harsher rung is fully restored. Disabled or pinned knobs do not block the
+  ladder.
+
+**User controls.** `dynamic.enabled` is the master switch. Each knob under
+`dynamic.settings` has:
+
+- `enabled: true|false` — fully opt this knob out of auto-tuning;
+- `fixed: <number>` — pin a permanent value (any number ≥ 0; clamped only to
+  the setting's hard bounds, and deliberately ignores the auto-tuning
+  `min`/`max` range); applied at initialisation even when the master switch or
+  the knob itself is otherwise passive;
+- `min` / `max` — bounds for automatic ramping;
+- `step` and `interval-ticks` — ramp size and minimum ticks between changes.
+
+Defaults: `enabled: true`, `target-mspt: 35.0`, `hysteresis-ms: 5.0`,
+`check-interval-ticks: 20`. Defaults are chosen as production starting values,
+not benchmarks: view/simulation distance start at the server properties and a
+loaded server walks the ladder down and back up as load changes.
+
+### 3. Always-on native optimization stack
+
+Core optimizations are code invariants, not toggles: Krypton-style flush
+consolidation + compression ordering, Lithium goal-selector empty-set fast
+paths, FerriteCore canonical empty property map, RailOptimization powered-rail
+lane batching, SLO structure-assembly caches, FastNoise zero-allocation palette
+counting, Alternate Current as the default redstone engine, VMP-style tracking
+staggering/range multiplier/per-type ranges, ServerCore-style block-entity
+budgets, and Folia-specific hot-path work (cached scheduler snapshots, COW
+player iteration, reusable connection tick scratch buffers, `HandlerList`
+membership-version caching, lazy in-progress tick data, listener-free tick
+event skipping, receiver-only time packets). Vanilla-behaviour-changing knobs
+(`rails.*`, `recipes.place-cooldown-ms`, `tracking.*`) default to exact no-op
+values. Full ledger: [docs/PORTS.md](docs/PORTS.md).
+
+### 4. Universal plugin compatibility (always on)
+
+Folia's three `folia-supported` load gates are removed; Paper, Spigot, Bukkit
+and Folia plugins load from the same folder. The legacy Bukkit scheduler is
+bridged onto Folia's global-region and async schedulers with underlying
+`ScheduledTask` tracking and cancellation, and off-region synchronous teleports
+are routed through region-aware `teleportAsync` instead of throwing. There is
+no `compat.mode`, no `unipaper.yml`, and no restart switch. Details and
+documented region-context semantics:
+[docs/PLUGIN_COMPAT.md](docs/PLUGIN_COMPAT.md).
+
+### 5. GC policy
+
+No JVM flag recommendations, no collector profiles, no launch modes. The fork
+keeps allocation work low in code (pooling/reuse, zero-allocation hot paths,
+memoization) and the runner may choose any GC.
+
+## Configuration
+
+`config/astramc.yml` is generated with explanatory comments on first boot and
+read once in `Main.main()` before plugin discovery; a restart applies edits.
+Values are validated/clamped defensively and malformed YAML falls back to
+in-code defaults with a logged error. See [docs/PORTS.md](docs/PORTS.md) for
+the full key reference.
+
+## Build & verification
+
+```bash
+git clone --filter=blob:none --branch ver/1.21.11 https://github.com/PaperMC/Folia.git server-fork/Folia
+cd server-fork/Folia
+./gradlew applyAllPatches --no-daemon --console=plain
+cd ../..
+python3 scripts/apply_astramc.py --fork-dir server-fork/Folia
+cd server-fork/Folia
+./gradlew createMojmapPaperclipJar --no-daemon --console=plain
 ```
-./gradlew createMojmapPaperclipJar
-```
-Low-memory build profile (768m heap, single worker) is preconfigured in the
-gradle properties used by this project.
 
-## Run
+The unified applier is idempotent (full replacement blocks are the applied
+markers) and fails loudly if an upstream anchor drifts. CI
+(`.github/workflows/build.yml`) runs exactly this sequence on JDK 21, then
+boots the built jar and gates on `Done (`, `AstraMC: config loaded` and no
+`ClassCastException`.
 
-```
-java -jar AstraMC-1.21.11-paperclip-mojmap.jar
-```
-No special JVM flags required or recommended — use whatever GC the runner
-prefers. Defaults are sane for small containers; per-world view/simulation
-distance still matter far more than any flag.
+## Benchmarks
 
-Configuration lives in `config/astramc.yml` (auto-generated, commented).
-
-## Benchmarked on the target class of host
-
-Two-vCPU / 4 GB container, flat world, view-distance 4, offline mode:
-
-| Load | AstraMC (all features) | baseline (features off) |
-|---|---|---|
-| 10 bots | 3.05 ms MSPT, 20.00 TPS | 2.53 ms MSPT, 20.00 TPS |
-| 50 bots | 9.92 ms MSPT, 19.87 TPS | 6.66 ms MSPT, 20.00 TPS |
-| 100 bots | **20.49 ms MSPT, 19.73 TPS** | 23.40 ms MSPT, 19.67 TPS |
-| 100 bots (run 3) | **26.01 ms MSPT, 18.36 TPS** | 32.31 ms MSPT, 16.52 TPS |
-
-Worst-region MSPT, steady state, 60 s walks, protocol-authentic offline bots.
-At the 100-player mark the optimization stack wins by 12-19% with region
-threading on the same hardware.
-
-## Licensing
-
-AstraMC is GPLv3. Folia/Paper are GPLv3-family; the ported references permit redistribution under
-their terms or via license-compatible reimplementation. See PATCHES-LICENSE
-upstream and docs/INVENTORY.md for the per-feature license ledger. No
-all-rights-reserved code is included; the one ARR reference
-(view-distance-fix) was excluded and is tracked as a clean-room task.
+Current paired measurements against stock Paper 1.21.11 build 133 (same flat
+world, 100 protocol-authentic walking bots in 8 clusters of 12/13, vd/sd 6,
+4 pinned CPUs, dynamic off for the A/B/C cells) and the dynamic-ladder proof
+cell live in [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md). Reproduce
+with `scripts/bench_headline.sh` and `scripts/bench/cell.py`; bot sources are
+pinned in `scripts/bench/`.
 
 ## Status
 
-Boot-verified, join-verified (protocol-authentic bots), plugin-corpus
-verified, benchmark-matrix verified on 2026-10-20/21 against the 1.21.11
-line. Roadmap: RailOptimization and Alternate Current redstone ports,
-Lithium/FerriteCore/Krypton/VMP/ServerCore/ScalableLux mining ports,
-anti-xray, and the clean-room view-distance trick.
+Boot-verified, join-verified with protocol-authentic bots, single-thread and
+multi-thread benchmark cells run on the current fork, dynamic shed/restore
+ladder runtime-verified, synthetic legacy-plugin scheduler probe verified, and
+CI green for the redesign commit. Deferred items (FastNoise algorithm swap,
+VMP area maps/per-player render distance) and out-of-scope items (Disable
+Portal Checks, View Distance Fix, Spark, Ksyxis, Chunky) are recorded in
+[docs/INVENTORY.md](docs/INVENTORY.md) and [docs/PORTS.md](docs/PORTS.md).

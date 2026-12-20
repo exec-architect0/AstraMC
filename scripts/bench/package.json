@@ -1,0 +1,10 @@
+{
+  "name": "astramc-bench-bots",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Protocol bots for the AstraMC benchmark harness (scripts/bench/cell.py)",
+  "main": "bot.js",
+  "dependencies": {
+    "minecraft-protocol": "1.68.0"
+  }
+}
